@@ -1,0 +1,48 @@
+#version 450
+// The picture filters at present (picture_filter.cpp): the colour filter (a 3x4 matrix on the colours: hue, saturation,
+// temperature, tint, contrast, brightness) and the PS1 filter, the picture as a TV of the late 90s showed the console's:
+//  - on a grid of about 240 lines: each virtual pixel k x k (k = the output's height / 240, a whole number, 1 at the least)
+//    takes the colour at its centre;
+//  - more saturated (x1.35 around the luma) and more contrast (x1.15 around the middle grey);
+//  - each channel to 5 bits (32 levels) with a 4x4 ordered dither on the virtual pixels;
+//  - optionally scanlines, darker by a quarter between the 240 lines.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform P {
+    vec4 src;   // xy: the part of the texture shown (its size / the texture's size)
+    vec4 dst;   // xy: the output's size; z: PS1 (1) or not (0); w: scanlines (1) or not (0)
+    vec4 r0;    // the colour matrix's rows: rgb weights and an offset
+    vec4 r1;
+    vec4 r2;
+};
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D target;
+
+const float bayer[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(dst.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec2 q = vec2(p) + 0.5;
+    ivec2 v = p;
+    bool ps1 = dst.z > 0.5;
+    if (ps1) {
+        int k = max(1, size.y / 240);
+        v = p / k;
+        q = vec2(v * k) + 0.5 * float(k);
+    }
+    vec3 x = clamp(textureLod(source, q / dst.xy * src.xy, 0.0).rgb, 0.0, 1.0);
+    vec4 c = vec4(x, 1.0);
+    x = clamp(vec3(dot(r0, c), dot(r1, c), dot(r2, c)), 0.0, 1.0);
+    if (ps1) {
+        x = mix(vec3(dot(x, vec3(0.299, 0.587, 0.114))), x, 1.35);
+        x = clamp((x - 0.5) * 1.15 + 0.5, 0.0, 1.0);
+        float d = (bayer[(v.y & 3) * 4 + (v.x & 3)] + 0.5) / 16.0;
+        x = floor(x * 31.0 + d) / 31.0;
+    }
+    if (dst.w > 0.5) {
+        float line = (float(p.y) + 0.5) / dst.y * 240.0;
+        x *= 1.0 - 0.25 * (0.5 - 0.5 * cos(6.2831853 * line));
+    }
+    imageStore(target, p, vec4(x, 1.0));
+}

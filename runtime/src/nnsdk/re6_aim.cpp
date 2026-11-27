@@ -1,0 +1,637 @@
+// Resident Evil 6: aim assist (re6_aim_sticks, below), and the read-only probe it was found with (DEBUG).
+//
+// The probe: with <data>/aim_probe present, once a second it writes to log.txt what an aim assist would work from: the units on
+// sUnit's move lines that are enemies (a class under uEnemy) or the player (under uPlayer), and the screen's camera.
+// It only reads game memory (through process_vm_readv, so a stale pointer reads as nothing instead of a crash) and
+// never writes it or the input.
+//
+// What it relies on (Switch 1.0.0, main's build ID 2a797a895c35383b), from main's code:
+// - MtDTI, the engine's class descriptors: +0x08 name, +0x10 next sibling, +0x18 first child, +0x20 parent. Every
+//   MtObject's vtable slot 5 (+0x28) is getDTI(), "adrp x0; add x0; ret" -- decoded here instead of called.
+// - sUnit: its DTI at main+0x2a5c638 and the instance pointer right after (main+0x2a5c670, cleared by ~sUnit at
+//   main+0x360014). Its move lines (sUnit vtable slot 15, main+0x16af050): count u32 at +0xe50; line i at
+//   +0x260 + 0x30*i: u32 flags, +0x268 the first cUnit. cUnit: +0x14 u32 flags (& 0x407 == 0x402: moving),
+//   +0x20 the next unit, +0x38 u64 line mask.
+// - sCamera: instance at main+0x2a5af08 (sCamera's DTI is main+0x2a5aed0); viewport k at +0x40 + 0x1a0*k with the
+//   uCamera at +0x08 and "on" at +0x20 from there (see re6_debug_render_dump in re6_display.cpp).
+
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "nnsdk/host.h"
+#include "nnsdk/ini.h"
+#include "nnsdk/runtime.h"
+
+namespace nnsdk {
+namespace {
+
+constexpr uint8_t kBuildId[8] = {0x2a, 0x79, 0x7a, 0x89, 0x5c, 0x35, 0x38, 0x3b};
+constexpr uint64_t kUnitInstance = 0x2a5c670, kCameraInstance = 0x2a5af08;
+
+uint64_t g_main = 0, g_main_end = 0, g_text_end = 0;
+constexpr float kPiF = 3.14159265f;
+
+// A read that fails (bad pointer) instead of crashing.
+bool peek(uint64_t addr, void* out, size_t n) {
+    if (addr < 0x10000) return false;
+    iovec local{out, n}, remote{reinterpret_cast<void*>(addr), n};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+template <class T> T rd(uint64_t addr, T fallback = T{}) {
+    T v;
+    return peek(addr, &v, sizeof v) ? v : fallback;
+}
+
+bool in_main(uint64_t a) { return a >= g_main && a < g_main_end; }
+
+// The object's class: decode its getDTI() (vtable slot 5).
+uint64_t dti_of(uint64_t obj) {
+    const uint64_t vt = rd<uint64_t>(obj);
+    if (!in_main(vt)) return 0;
+    const uint64_t fn = rd<uint64_t>(vt + 0x28);
+    if (fn < g_main || fn >= g_text_end) return 0;
+    uint32_t code[3];
+    if (!peek(fn, code, sizeof code)) return 0;
+    if ((code[0] & 0x9f00001f) != 0x90000000 || (code[1] & 0xffc003ff) != 0x91000000 || code[2] != 0xd65f03c0)
+        return 0;
+    int64_t imm = (code[0] >> 29 & 3) | int64_t(code[0] >> 5 & 0x7ffff) << 2;
+    if (imm & (1 << 20)) imm -= 1 << 21;
+    return ((fn & ~0xfffull) + (imm << 12)) + (code[1] >> 10 & 0xfff);
+}
+
+std::string dti_name(uint64_t dti) {
+    char b[64] = {};
+    const uint64_t s = rd<uint64_t>(dti + 8);
+    if (!in_main(s)) return "?";
+    peek(s, b, sizeof b - 1);
+    return b;
+}
+
+// Is dti `base` or a class under it?
+bool is_a(uint64_t dti, uint64_t base) {
+    for (int i = 0; dti && i < 32; ++i, dti = rd<uint64_t>(dti + 0x20))
+        if (dti == base) return true;
+    return false;
+}
+
+// Finds a class's DTI by name in the whole tree (from the root above sUnit's).
+uint64_t find_dti(uint64_t root, const char* name, int depth = 0) {
+    for (uint64_t c = rd<uint64_t>(root + 0x18); c && depth < 40; c = rd<uint64_t>(c + 0x10)) {
+        if (dti_name(c) == name) return c;
+        if (uint64_t f = find_dti(c, name, depth + 1)) return f;
+    }
+    return 0;
+}
+
+// Step 2 of the probe: where the game keeps the aim's angles. Ten times a second, the camera's direction (from its
+// position +0x60 and look point +0x80) as yaw = atan2(x, z) and pitch = asin(y); then every float in the camera, the
+// objects it points to and the two players is compared with yaw, -yaw, yaw + pi, -yaw + pi, pitch and -pitch (radians,
+// yaw wrapped to +-pi). Counted only while the view is turning, separately with and without ZL held; every 10 s the
+// places that kept matching are logged ("[aim] angle ...").
+struct Region {
+    char tag[24];
+    uint64_t addr;
+    uint32_t size;
+};
+
+float wrap(float a) {
+    while (a > kPiF) a -= 2 * kPiF;
+    while (a < -kPiF) a += 2 * kPiF;
+    return a;
+}
+
+void probe_angles(uint64_t player_dti) {
+    static std::unordered_map<std::string, int> hits;
+    static int moving[2] = {0, 0}, samples = 0;
+    static float last_yaw = 0, last_pitch = 0;
+    const uint64_t cams = rd<uint64_t>(g_main + kCameraInstance), unitmgr = rd<uint64_t>(g_main + kUnitInstance);
+    uint64_t cam = 0;
+    for (int k = 0; cams && k < 8 && !cam; ++k) {
+        const uint64_t vp = cams + 0x40 + 0x1a0ull * k;
+        if (rd<uint8_t>(vp + 0x20)) cam = rd<uint64_t>(vp + 0x8);
+    }
+    float p[3], t[3];
+    if (!cam || !peek(cam + 0x60, p, sizeof p) || !peek(cam + 0x80, t, sizeof t)) return;
+    float fx = t[0] - p[0], fy = t[1] - p[1], fz = t[2] - p[2];
+    const float n = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if (n < 1e-3f) return;
+    fx /= n, fy /= n, fz /= n;
+    const float yaw = std::atan2(fx, fz), pitch = std::asin(fy);
+    const bool turning = std::fabs(wrap(yaw - last_yaw)) > 0.03f || std::fabs(pitch - last_pitch) > 0.03f;
+    last_yaw = yaw, last_pitch = pitch;
+    NnsdkInput* in = host().input;
+    const int zl = in && (in->buttons.load() & (1ull << 8)) ? 1 : 0;
+    std::vector<Region> regions;
+    regions.push_back({"cam", cam, 0x3000});
+    for (uint32_t o = 0; o < 0x1000; o += 8) {
+        const uint64_t q = rd<uint64_t>(cam + o);
+        if (q < 0x100000 || (q & 7) || in_main(q) || q == cam || regions.size() > 40) continue;
+        Region r{};
+        snprintf(r.tag, sizeof r.tag, "cam+%x>", o);
+        r.addr = q, r.size = 0x1000;
+        regions.push_back(r);
+    }
+    int pl = 0;
+    for (uint32_t l = 0; unitmgr && l < rd<uint32_t>(unitmgr + 0xe50) && l < 64; ++l)
+        for (uint64_t u = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), c = 0; u && c < 4096; ++c, u = rd<uint64_t>(u + 0x20))
+            if (is_a(dti_of(u), player_dti)) {
+                Region r{};
+                snprintf(r.tag, sizeof r.tag, "%s", dti_name(dti_of(u)).c_str());
+                r.addr = u, r.size = 0x8000;
+                regions.push_back(r);
+                ++pl;
+            }
+    if (turning) {
+        ++moving[zl];
+        static std::vector<float> buf(0x8000 / 4);
+        const float want[6] = {yaw, -yaw, wrap(yaw + kPiF), wrap(-yaw + kPiF), pitch, -pitch};
+        static const char* names[6] = {"yaw", "-yaw", "yaw+pi", "-yaw+pi", "pitch", "-pitch"};
+        for (const Region& r : regions) {
+            if (!peek(r.addr, buf.data(), r.size)) continue;
+            for (uint32_t i = 0; i < r.size / 4; ++i) {
+                const float v = buf[i];
+                if (!(v > -7 && v < 7)) continue;
+                for (int k = 0; k < 6; ++k) {
+                    const float d = k < 4 ? std::fabs(wrap(v - want[k])) : std::fabs(v - want[k]);
+                    if (d < 0.03f) ++hits[std::string(r.tag) + " +" + std::to_string(i * 4) + " " + names[k] + (zl ? " ZL" : "")];
+                }
+            }
+        }
+    }
+    if (++samples % 100) return;
+    printf("[aim] angles: %d turning samples (%d with ZL); cam %s, %d players\n", moving[0] + moving[1], moving[1],
+           dti_name(dti_of(cam)).c_str(), pl);
+    for (const auto& [key, count] : hits) {
+        const int total = moving[key.size() > 3 && key.compare(key.size() - 3, 3, " ZL") == 0 ? 1 : 0];
+        if (total >= 8 && count * 10 >= total * 7) printf("[aim] angle %s: %d / %d\n", key.c_str(), count, total);
+    }
+    fflush(stdout);
+}
+
+// Step 3 (DEBUG, <data>/aim_test): which of the angle copies found by step 2 turns the view when written. Each ZL
+// press tries the next one: 0.3 s after the press it notes the camera's yaw, adds 0.35 rad (20 degrees) to that
+// float (or takes it away, for a -yaw copy), and 0.4 s later logs how far the view turned ("[aim] test ...").
+struct Candidate {
+    const char* tag;
+    uint32_t ptr_off;  // 0: in the camera itself; else the pointer in the camera to the object holding it
+    uint32_t off;
+    float sign;
+};
+constexpr Candidate kCandidates[] = {
+    {"cam+1c0 yaw", 0, 0x1c0, 1},   {"cam+1d0 -yaw", 0, 0x1d0, -1},   {"cam+1964 yaw", 0, 0x1964, 1},
+    {"cam+196c yaw", 0, 0x196c, 1}, {"cam+1e0>2c4 yaw", 0x1e0, 0x2c4, 1}, {"cam+1e0>2cc yaw", 0x1e0, 0x2cc, 1},
+};
+
+uint64_t screen_camera() {
+    const uint64_t cams = rd<uint64_t>(g_main + kCameraInstance);
+    for (int k = 0; cams && k < 8; ++k) {
+        const uint64_t vp = cams + 0x40 + 0x1a0ull * k;
+        if (rd<uint8_t>(vp + 0x20)) return rd<uint64_t>(vp + 0x8);
+    }
+    return 0;
+}
+
+bool camera_yaw(uint64_t cam, float& yaw) {
+    float p[3], t[3];
+    if (!peek(cam + 0x60, p, sizeof p) || !peek(cam + 0x80, t, sizeof t)) return false;
+    yaw = std::atan2(t[0] - p[0], t[2] - p[2]);
+    return true;
+}
+
+bool poke_float(uint64_t addr, float v) {
+    iovec local{&v, sizeof v}, remote{reinterpret_cast<void*>(addr), sizeof v};
+    return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(sizeof v);
+}
+
+void test_loop(const std::string& flag) {
+    static int next = 0;
+    bool was = false;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (access(flag.c_str(), F_OK) != 0) continue;
+        NnsdkInput* in = host().input;
+        const bool zl = in && (in->buttons.load() & (1ull << 8));
+        const bool pressed = zl && !was;
+        was = zl;
+        if (!pressed) continue;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const uint64_t cam = screen_camera();
+        const Candidate& c = kCandidates[next % (sizeof kCandidates / sizeof *kCandidates)];
+        ++next;
+        float before, after, v;
+        const uint64_t holder = c.ptr_off ? rd<uint64_t>(cam + c.ptr_off) : cam;
+        if (!cam || !holder || !camera_yaw(cam, before) || !peek(holder + c.off, &v, sizeof v)) {
+            printf("[aim] test %s: can't read\n", c.tag);
+            fflush(stdout);
+            continue;
+        }
+        poke_float(holder + c.off, v + 0.35f * c.sign);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        camera_yaw(cam, after);
+        float now = 0;
+        peek(holder + c.off, &now, sizeof now);
+        printf("[aim] test %s: value %.3f -> wrote %.3f, now %.3f; view turned %.1f degrees (want 20)\n", c.tag, v,
+               v + 0.35f * c.sign, now, wrap(after - before) * 180 / kPiF);
+        fflush(stdout);
+    }
+}
+
+void loop() {
+    const char* data = getenv("NIER_DATA");
+    const std::string flag = std::string(data ? data : ".") + "/aim_probe";
+    uint64_t player_dti = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (access(flag.c_str(), F_OK) != 0) continue;
+        if (!player_dti) {
+            uint64_t root = g_main + 0x2a5c638;  // sUnit's DTI; up to the root
+            for (int i = 0; i < 32 && rd<uint64_t>(root + 0x20); ++i) root = rd<uint64_t>(root + 0x20);
+            player_dti = find_dti(root, "uPlayer");
+            if (!player_dti) continue;
+        }
+        probe_angles(player_dti);
+    }
+}
+
+// ---- The aim assist (mhr.ini aim_assist = 1 weak, 2 medium, 3 strong; the settings menu's Gameplay > Aim assist) ----
+//
+// Snap, follow and deceleration while aiming, as in later Resident Evils (see re6_aim_sticks). Nothing else changes:
+// only this device's camera and the stick its player gives.
+// Camera (uCameraCtrl, from sCamera's first viewport on): +0x60 position, +0x80 the point it looks at (centimetres,
+// y up); the angles it turns to: +0x1960 pitch, +0x1964 yaw, radians, yaw = atan2(x, z) and pitch = asin(y) of the
+// view's direction (found by writing each copy: only these turn the view and stay, the others are overwritten).
+
+struct Vec {
+    float x, y, z;
+};
+Vec operator-(Vec a, Vec b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+float dot(Vec a, Vec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec cross(Vec a, Vec b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+Vec unit(Vec a) {
+    const float n = std::sqrt(dot(a, a));
+    return n > 1e-6f ? Vec{a.x / n, a.y / n, a.z / n} : Vec{0, 0, 0};
+}
+
+constexpr float kAimHeight = 150.0f, kMaxDistance = 4000.0f;
+constexpr uint32_t kPitch = 0x1960, kYaw = 0x1964;
+constexpr int32_t kPlayerStick = 2000;  // any deliberate push or drag: the player is turning the camera
+constexpr int64_t kSnapNs = 300'000'000;
+constexpr float kLeadS = 0.025f;  // the follow aims this far ahead of the head's movement (about the frame it lags)
+struct Level {
+    float cone_deg;     // the snap's reach from the crosshair
+    float follow;       // how much of the target's movement the follow keeps up with (1: all of it)
+    float break_deg;    // how far the player moves the crosshair off the head before the follow lets go
+    float body_slow, head_slow;  // the player's stick on an enemy's body, on a head
+};
+constexpr Level kLevels[4] = {{0, 0, 0, 1, 1},
+                              {10.0f, 0.50f, 3.0f, 0.85f, 0.75f},
+                              {20.0f, 0.80f, 5.0f, 0.75f, 0.60f},
+                              {35.0f, 1.00f, 8.0f, 0.60f, 0.45f}};
+
+std::atomic<uint64_t> g_enemy_class{0};
+
+uint64_t enemy_class() {
+    uint64_t d = g_enemy_class.load(std::memory_order_relaxed);
+    if (d) return d;
+    uint64_t root = g_main + 0x2a5c638;
+    for (int i = 0; i < 32 && rd<uint64_t>(root + 0x20); ++i) root = rd<uint64_t>(root + 0x20);
+    d = find_dti(root, "uEnemy");
+    g_enemy_class.store(d, std::memory_order_relaxed);
+    return d;
+}
+
+int64_t now_ns() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+}
+
+int level() {  // aim_assist from mhr.ini, read again once a second
+    static std::atomic<int64_t> next{0};
+    static std::atomic<int> cached{0};
+    const int64_t t = now_ns();
+    if (t >= next.load(std::memory_order_relaxed)) {
+        next.store(t + 1'000'000'000, std::memory_order_relaxed);
+        const int v = static_cast<int>(ini::number("aim_assist"));
+        cached.store(v < 0 ? 0 : v > 3 ? 3 : v, std::memory_order_relaxed);
+    }
+    return cached.load(std::memory_order_relaxed);
+}
+
+// Whether a class under uEnemy is one to aim at: not the people the game also makes "enemies" (civilians, survivors,
+// hostages, corpses, BSAA soldiers), nor helicopters and vehicles. Bosses are. (The same lists as re6_enemies.cpp's.)
+bool hostile(uint64_t dti) {
+    static std::unordered_map<uint64_t, bool> known;
+    static std::mutex m;
+    std::lock_guard lock(m);
+    if (auto it = known.find(dti); it != known.end()) return it->second;
+    const std::string name = dti_name(dti);
+    bool ok = true;
+    if (name.size() >= 7 && name.compare(0, 3, "uEm") == 0) {
+        const int id = atoi(name.c_str() + 3);
+        if (id == 5015 || id == 5050 || id == 5457) ok = false;               // a corpse, BSAA soldiers, an old lady
+        if (id >= 5100 && id < 5200 && id != 5181 && id != 5191) ok = false;  // civilians (not the police, firemen zombies)
+        if (id >= 5070 && id < 5090) ok = false;                              // Chris's civilians and their families
+        if (id >= 5300 && id < 5350) ok = false;                              // corpses, hostages, calls for help
+        if (id >= 5450 && id < 5500) ok = false;                              // the survivors (Ben, Alex, Nancy...)
+        if (id >= 5800 && id < 6000) ok = false;                              // BSAA soldiers (Marco, Keaton...)
+        if (id >= 9900) ok = false;                                           // helicopters, cars, bikes
+    }
+    known[dti] = ok;
+    return ok;
+}
+
+// The enemy's head: joint 4 of its skeleton (the top of the neck chain for every enemy seen: about 156 cm on a standing
+// zombie, 37 cm on one crawling). The skeleton: +0x568 the joints (0xc0 bytes each, the world position at +0x50),
+// +0x560 how many (u32). Without one, kAimHeight above its feet (+0x60).
+bool head_of(uint64_t e, Vec& p) {
+    const uint64_t joints = rd<uint64_t>(e + 0x568);
+    const uint32_t count = rd<uint32_t>(e + 0x560);
+    float w[4];
+    if (joints && count > 5 && count < 512 && peek(joints + 4 * 0xc0 + 0x50, w, sizeof w) && w[3] == 1.0f) {
+        p = {w[0], w[1], w[2]};
+        return true;
+    }
+    if (!peek(e + 0x60, &p, sizeof p)) return false;
+    p.y += kAimHeight;
+    return true;
+}
+
+// Is e still one of the enemies on sUnit's lines (it may have gone: dead, or the area unloaded)?
+bool still_there(uint64_t e) {
+    const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance), enemy = enemy_class();
+    const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
+    for (uint32_t l = 0; unitmgr && l < lines && l < 64; ++l)
+        for (uint64_t u = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; u && n < 4096; ++n, u = rd<uint64_t>(u + 0x20))
+            if (u == e) return is_a(dti_of(u), enemy);
+    return false;
+}
+
+// The enemy whose head is nearest the crosshair inside the cone, or 0.
+uint64_t pick_target(uint64_t cam, float cone_deg) {
+    Vec pos, look;
+    if (!peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) return 0;
+    const Vec f = unit(look - pos);
+    if (dot(f, f) < 0.5f) return 0;
+    const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance), enemy = enemy_class();
+    if (!unitmgr || !enemy) return 0;
+    const float cone = std::cos(cone_deg * kPiF / 180.0f);
+    uint64_t best = 0;
+    float best_cos = cone;
+    const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
+    for (uint32_t l = 0; l < lines && l < 64; ++l)
+        for (uint64_t e = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; e && n < 4096; ++n, e = rd<uint64_t>(e + 0x20)) {
+            const uint64_t cls = dti_of(e);
+            if (!is_a(cls, enemy) || !hostile(cls)) continue;
+            Vec p;
+            if (!head_of(e, p)) continue;
+            const Vec d = p - pos;
+            const float dist = std::sqrt(dot(d, d));
+            if (dist < 50.0f || dist > kMaxDistance) continue;
+            const float c = dot(d, f) / dist;
+            if (c > best_cos) best_cos = c, best = e;
+        }
+    return best;
+}
+
+// The view doesn't point exactly where the angles say: the game adds its own bit (about 2.1 degrees up on the Odin 2,
+// whatever the distance). Measured while aiming at a target with the stick still (the view's direction from +0x60 to
+// +0x80 against the angles written), smoothed, and taken off what is written, on each device.
+float g_bias_yaw = 0, g_bias_pitch = 0;
+
+void measure_bias(uint64_t cam) {
+    Vec pos, look;
+    if (!peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) return;
+    const Vec d = unit(look - pos);
+    if (dot(d, d) < 0.5f) return;
+    const float dy = wrap(std::atan2(d.x, d.z) - rd<float>(cam + kYaw)), dp = std::asin(d.y) - rd<float>(cam + kPitch);
+    const float lim = 5.0f * kPiF / 180.0f;
+    if (std::fabs(dy) > lim || std::fabs(dp) > lim) return;  // (a camera change, not the bias)
+    g_bias_yaw += 0.1f * (dy - g_bias_yaw);
+    g_bias_pitch += 0.1f * (dp - g_bias_pitch);
+}
+
+// Turns the camera to the target's head; false if the target or the camera can't be read.
+bool aim_at(uint64_t cam, uint64_t e) {
+    Vec pos, head;
+    if (!peek(cam + 0x60, &pos, sizeof pos) || !head_of(e, head)) return false;
+    const Vec d = unit(head - pos);
+    if (dot(d, d) < 0.5f) return false;
+    float pitch = std::asin(d.y);
+    pitch = pitch > 1.2f ? 1.2f : pitch < -1.2f ? -1.2f : pitch;
+    pitch -= g_bias_pitch;
+    return poke_float(cam + kYaw, wrap(std::atan2(d.x, d.z) - g_bias_yaw)) && poke_float(cam + kPitch, pitch);
+}
+
+// What the lock is aiming at, for the log: the target's head and every joint's height above its feet (does the
+// skeleton follow it when it lies down?). At the lock and once a second while it lasts.
+void log_target(uint64_t e, const char* why) {
+    Vec feet{}, head{};
+    peek(e + 0x60, &feet, sizeof feet);
+    head_of(e, head);
+    const uint64_t joints = rd<uint64_t>(e + 0x568);
+    const uint32_t count = rd<uint32_t>(e + 0x560);
+    printf("[aim] %s %s %#lx: head %.0f %.0f %.0f, feet %.0f %.0f %.0f, %u joints:", why, dti_name(dti_of(e)).c_str(),
+           (unsigned long)e, head.x, head.y, head.z, feet.x, feet.y, feet.z, count);
+    for (uint32_t k = 0; joints && k < count && k < 64; ++k) {
+        float w[4];
+        if (!peek(joints + k * 0xc0 + 0x50, w, sizeof w)) break;
+        printf(" %u:%.0f", k, w[1] - feet.y);
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
+// The view's direction to a point, as the camera's angles (yaw = atan2(x, z), pitch = asin(y)).
+bool angles_to(Vec from, Vec to, float& yaw, float& pitch) {
+    const Vec d = unit(to - from);
+    if (dot(d, d) < 0.5f) return false;
+    yaw = std::atan2(d.x, d.z);
+    pitch = std::asin(d.y);
+    return true;
+}
+
+// How much to slow the player's aim now (1: not at all): the crosshair on an enemy's body (within ~30 cm of one of
+// its joints), or on its head (within ~18 cm of joint 4).
+float slow_factor(uint64_t cam, const Level& lv) {
+    Vec pos, look;
+    if (!peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) return 1.0f;
+    const Vec f = unit(look - pos);
+    const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance), enemy = enemy_class();
+    if (!unitmgr || !enemy) return 1.0f;
+    float slow = 1.0f;
+    const float near_cos = std::cos(20.0f * kPiF / 180.0f);
+    const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
+    for (uint32_t l = 0; l < lines && l < 64; ++l)
+        for (uint64_t e = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; e && n < 4096; ++n, e = rd<uint64_t>(e + 0x20)) {
+            const uint64_t cls = dti_of(e);
+            if (!is_a(cls, enemy) || !hostile(cls)) continue;
+            Vec head;
+            if (!head_of(e, head)) continue;
+            Vec d = head - pos;
+            float dist = std::sqrt(dot(d, d));
+            if (dist < 50.0f || dist > kMaxDistance || dot(d, f) / dist < near_cos) continue;
+            if (std::acos(std::fmin(1.0f, dot(d, f) / dist)) < std::atan(18.0f / dist)) return lv.head_slow;
+            const uint64_t joints = rd<uint64_t>(e + 0x568);
+            const uint32_t count = rd<uint32_t>(e + 0x560);
+            for (uint32_t k = 0; joints && count < 512 && k < count; ++k) {
+                float w[4];
+                if (!peek(joints + k * 0xc0 + 0x50, w, sizeof w) || w[3] != 1.0f) break;
+                d = Vec{w[0], w[1], w[2]} - pos;
+                dist = std::sqrt(dot(d, d));
+                if (dist > 1.0f && std::acos(std::fmin(1.0f, dot(d, f) / dist)) < std::atan(30.0f / dist)) {
+                    slow = std::fmin(slow, lv.body_slow);
+                    break;
+                }
+            }
+        }
+    return slow;
+}
+
+}  // namespace
+
+// From hid.cpp fill_state, every time the game reads the pad (on the game's thread, before it moves the camera), with
+// the player's right stick. While ZL is held:
+// - Snap: when it goes down, the enemy whose head is nearest the crosshair inside the strength's cone is the target,
+//   and for kSnapNs (the gun coming up, the camera moving to the shoulder) the camera is turned onto its head.
+// - Follow: then the camera is set on the target's head every few ms (a little ahead of its movement, so a swaying
+//   head doesn't leave it behind), plus the player's offset: while the player turns the camera, where they leave the
+//   crosshair relative to the head is kept. Once that offset passes the strength's break_deg (the player moved off
+//   it, or below full strength the target outran it), or the target is gone, the follow ends.
+// - Deceleration: the player's stick is slowed while the crosshair is on an enemy, more on a head (any enemy).
+// ZL up: all of it stops.
+void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
+    if (!g_main) return;
+    static bool was_aiming = false, have_prev = false;
+    static uint64_t target = 0;
+    static int64_t snap_until = 0, next = 0, next_slow = 0, next_log = 0;
+    static float prev_yaw = 0, prev_pitch = 0, slow = 1.0f, off_yaw = 0, off_pitch = 0, vel_yaw = 0, vel_pitch = 0;
+    static int64_t prev_t = 0;
+    const bool aiming = (buttons & (1ull << 8)) != 0;  // ZL
+    const bool pressed = aiming && !was_aiming;
+    was_aiming = aiming;
+    const int lv = aiming ? level() : 0;
+    if (!lv) {
+        target = 0;
+        return;
+    }
+    const Level& L = kLevels[lv];
+    const int64_t t = now_ns();
+    const uint64_t cam = screen_camera();
+    if (!cam) return;
+    if (pressed) {
+        target = pick_target(cam, L.cone_deg);
+        snap_until = t + kSnapNs;
+        have_prev = false;
+        off_yaw = off_pitch = vel_yaw = vel_pitch = 0;
+        next = 0;
+        if (target) {
+            log_target(target, "lock on");
+            printf("[aim] view bias %.2f / %.2f degrees (yaw / pitch)\n", g_bias_yaw * 57.2958f, g_bias_pitch * 57.2958f);
+            next_log = t + 1'000'000'000;
+        }
+    }
+    if (t >= next_slow) next_slow = t + 8'000'000, slow = slow_factor(cam, L);
+    const bool player_turns = int64_t{rx} * rx + int64_t{ry} * ry > int64_t{kPlayerStick} * kPlayerStick;
+    // (slowed on an enemy, but not while the player is turning away from the one being followed: letting go is easy)
+    if (slow < 1.0f && !(target && player_turns)) rx = static_cast<int32_t>(rx * slow), ry = static_cast<int32_t>(ry * slow);
+    if (!target || t < next) return;
+    next = t + 4'000'000;  // every 4 ms at most (the game reads the pad several times a frame)
+    Vec pos, head;
+    float yaw, pitch;
+    if (!still_there(target) || !peek(cam + 0x60, &pos, sizeof pos) || !head_of(target, head) ||
+        !angles_to(pos, head, yaw, pitch)) {
+        printf("[aim] follow ends: the target is gone\n");
+        target = 0;
+        return;
+    }
+    // How fast the head moves across the view (radians a second, smoothed), for the lead below
+    const float dt = have_prev ? std::fmax(0.002f, std::fmin(0.1f, (t - prev_t) * 1e-9f)) : 0.0f;
+    if (have_prev) {
+        vel_yaw = 0.5f * vel_yaw + 0.5f * wrap(yaw - prev_yaw) / dt;
+        vel_pitch = 0.5f * vel_pitch + 0.5f * (pitch - prev_pitch) / dt;
+    }
+    if (t < snap_until && !player_turns) {  // snap: onto the head
+        measure_bias(cam);
+        aim_at(cam, target);
+        off_yaw = off_pitch = 0;
+    } else if (player_turns) {
+        // The player adjusts: where they put the crosshair, relative to the head, is kept from now on
+        snap_until = 0;
+        off_yaw = wrap(rd<float>(cam + kYaw) + g_bias_yaw - yaw);
+        off_pitch = rd<float>(cam + kPitch) + g_bias_pitch - pitch;
+        if (std::sqrt(off_yaw * off_yaw + off_pitch * off_pitch) > L.break_deg * kPiF / 180.0f) {
+            printf("[aim] follow ends: the crosshair left the target\n");
+            target = 0;
+            return;
+        }
+    } else {
+        // Follow: the head (plus the player's offset), led by kLeadS of its movement, set each time (no drift). Below
+        // full strength the part of the head's movement not kept up with goes into the offset: a fast target gets away
+        snap_until = 0;
+        if (have_prev && L.follow < 1.0f) {
+            off_yaw -= (1.0f - L.follow) * wrap(yaw - prev_yaw);
+            off_pitch -= (1.0f - L.follow) * (pitch - prev_pitch);
+            if (std::sqrt(off_yaw * off_yaw + off_pitch * off_pitch) > L.break_deg * kPiF / 180.0f) {
+                printf("[aim] follow ends: the target got away\n");
+                target = 0;
+                return;
+            }
+        }
+        measure_bias(cam);
+        float ny = yaw + off_yaw + vel_yaw * kLeadS * L.follow - g_bias_yaw;
+        float np = pitch + off_pitch + vel_pitch * kLeadS * L.follow - g_bias_pitch;
+        np = np > 1.2f ? 1.2f : np < -1.2f ? -1.2f : np;
+        poke_float(cam + kYaw, wrap(ny));
+        poke_float(cam + kPitch, np);
+    }
+    prev_t = t;
+    if (t >= next_log) log_target(target, "on"), next_log = t + 1'000'000'000;
+}
+
+// The player characters on sUnit's lines (this device's player, the partner), for re6_cheats.cpp
+void re6_players(std::vector<uint64_t>& out) {
+    out.clear();
+    if (!g_main) return;
+    static uint64_t player = 0;
+    if (!player) {
+        uint64_t root = g_main + 0x2a5c638;
+        for (int i = 0; i < 32 && rd<uint64_t>(root + 0x20); ++i) root = rd<uint64_t>(root + 0x20);
+        player = find_dti(root, "uPlayer");
+        if (!player) return;
+    }
+    const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance);
+    const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
+    for (uint32_t l = 0; unitmgr && l < lines && l < 64; ++l)
+        for (uint64_t u = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; u && n < 4096; ++n, u = rd<uint64_t>(u + 0x20))
+            if (is_a(dti_of(u), player)) out.push_back(u);
+}
+
+void start_re6_aim(const NnsdkHost& host) {
+    if (!host.main_base || memcmp(host.main_build_id, kBuildId, sizeof kBuildId) != 0) return;
+    g_main = reinterpret_cast<uint64_t>(host.main_base);
+    g_main_end = g_main + host.main_size;
+    g_text_end = g_main + host.main_text_size;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread(loop).detach();
+        const char* data = getenv("NIER_DATA");
+        std::thread(test_loop, std::string(data ? data : ".") + "/aim_test").detach();
+    });
+}
+
+}  // namespace nnsdk
