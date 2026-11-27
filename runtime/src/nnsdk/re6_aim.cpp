@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -371,13 +372,21 @@ bool head_of(uint64_t e, Vec& p) {
     return true;
 }
 
+// Alive: the hit points the damage code uses (0x970c40: s16 +0x1368 now, +0x136a the most; the player's are the same
+// fields). Without a maximum the class doesn't keep them there: taken as alive.
+bool alive(uint64_t e) {
+    int16_t hp[2] = {};
+    if (!peek(e + 0x1368, hp, sizeof hp)) return false;
+    return hp[1] <= 0 || hp[0] > 0;
+}
+
 // Is e still one of the enemies on sUnit's lines (it may have gone: dead, or the area unloaded)?
 bool still_there(uint64_t e) {
     const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance), enemy = enemy_class();
     const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
     for (uint32_t l = 0; unitmgr && l < lines && l < 64; ++l)
         for (uint64_t u = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; u && n < 4096; ++n, u = rd<uint64_t>(u + 0x20))
-            if (u == e) return is_a(dti_of(u), enemy);
+            if (u == e) return is_a(dti_of(u), enemy) && alive(u);
     return false;
 }
 
@@ -396,7 +405,7 @@ uint64_t pick_target(uint64_t cam, float cone_deg) {
     for (uint32_t l = 0; l < lines && l < 64; ++l)
         for (uint64_t e = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; e && n < 4096; ++n, e = rd<uint64_t>(e + 0x20)) {
             const uint64_t cls = dti_of(e);
-            if (!is_a(cls, enemy) || !hostile(cls)) continue;
+            if (!is_a(cls, enemy) || !hostile(cls) || !alive(e)) continue;
             Vec p;
             if (!head_of(e, p)) continue;
             const Vec d = p - pos;
@@ -408,33 +417,45 @@ uint64_t pick_target(uint64_t cam, float cone_deg) {
     return best;
 }
 
-// The view doesn't point exactly where the angles say: the game adds its own bit (about 2.1 degrees up on the Odin 2,
-// whatever the distance). Measured while aiming at a target with the stick still (the view's direction from +0x60 to
-// +0x80 against the angles written), smoothed, and taken off what is written, on each device.
-float g_bias_yaw = 0, g_bias_pitch = 0;
+// The view doesn't point exactly where the written angles say: the game adds its own bit, and it isn't a constant (the
+// old measure, smoothed over every lock, went from -3.8 to +3.0 degrees sideways: the crosshair beside the head). So
+// the view itself (+0x60 to +0x80) is what's aimed: each time it has moved on (a new frame), what it is still off the
+// aim point goes, in part, into a correction added to what is written. Kept from one lock to the next (the bit the game
+// adds changes slowly), at most kMaxCorrection.
+constexpr float kCorrectionGain = 0.6f;  // of each frame's error (the view is a frame behind what is written)
+constexpr float kMaxCorrection = 6.0f * kPiF / 180.0f;
+float g_corr_yaw = 0, g_corr_pitch = 0;
 
-void measure_bias(uint64_t cam) {
+// The view's direction now, as angles; false if it can't be read.
+bool view_angles(uint64_t cam, float& yaw, float& pitch, Vec* raw = nullptr) {
     Vec pos, look;
-    if (!peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) return;
+    if (!peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) return false;
     const Vec d = unit(look - pos);
-    if (dot(d, d) < 0.5f) return;
-    const float dy = wrap(std::atan2(d.x, d.z) - rd<float>(cam + kYaw)), dp = std::asin(d.y) - rd<float>(cam + kPitch);
-    const float lim = 5.0f * kPiF / 180.0f;
-    if (std::fabs(dy) > lim || std::fabs(dp) > lim) return;  // (a camera change, not the bias)
-    g_bias_yaw += 0.1f * (dy - g_bias_yaw);
-    g_bias_pitch += 0.1f * (dp - g_bias_pitch);
+    if (dot(d, d) < 0.5f) return false;
+    if (raw) *raw = d;
+    yaw = std::atan2(d.x, d.z);
+    pitch = std::asin(d.y);
+    return true;
 }
 
-// Turns the camera to the target's head; false if the target or the camera can't be read.
-bool aim_at(uint64_t cam, uint64_t e) {
-    Vec pos, head;
-    if (!peek(cam + 0x60, &pos, sizeof pos) || !head_of(e, head)) return false;
-    const Vec d = unit(head - pos);
-    if (dot(d, d) < 0.5f) return false;
-    float pitch = std::asin(d.y);
-    pitch = pitch > 1.2f ? 1.2f : pitch < -1.2f ? -1.2f : pitch;
-    pitch -= g_bias_pitch;
-    return poke_float(cam + kYaw, wrap(std::atan2(d.x, d.z) - g_bias_yaw)) && poke_float(cam + kPitch, pitch);
+// Steers the view onto (yaw, pitch): the correction updated from the view's error when the view has moved on since last
+// time (else the same frame's error would be added again), then the angles written.
+void steer(uint64_t cam, float yaw, float pitch) {
+    static Vec last{};
+    float vy, vp;
+    Vec raw;
+    if (view_angles(cam, vy, vp, &raw) && (raw.x != last.x || raw.y != last.y || raw.z != last.z)) {
+        last = raw;
+        const float ey = wrap(yaw - vy), ep = pitch - vp;
+        if (std::fabs(ey) < 10.0f * kPiF / 180.0f && std::fabs(ep) < 10.0f * kPiF / 180.0f) {  // (else a camera cut)
+            g_corr_yaw = std::clamp(g_corr_yaw + kCorrectionGain * ey, -kMaxCorrection, kMaxCorrection);
+            g_corr_pitch = std::clamp(g_corr_pitch + kCorrectionGain * ep, -kMaxCorrection, kMaxCorrection);
+        }
+    }
+    float p = pitch + g_corr_pitch;
+    p = p > 1.2f ? 1.2f : p < -1.2f ? -1.2f : p;
+    poke_float(cam + kYaw, wrap(yaw + g_corr_yaw));
+    poke_float(cam + kPitch, p);
 }
 
 // What the lock is aiming at, for the log: the target's head and every joint's height above its feet (does the
@@ -445,8 +466,10 @@ void log_target(uint64_t e, const char* why) {
     head_of(e, head);
     const uint64_t joints = rd<uint64_t>(e + 0x568);
     const uint32_t count = rd<uint32_t>(e + 0x560);
-    printf("[aim] %s %s %#lx: head %.0f %.0f %.0f, feet %.0f %.0f %.0f, %u joints:", why, dti_name(dti_of(e)).c_str(),
-           (unsigned long)e, head.x, head.y, head.z, feet.x, feet.y, feet.z, count);
+    int16_t hp[2] = {};
+    peek(e + 0x1368, hp, sizeof hp);
+    printf("[aim] %s %s %#lx: hp %d/%d, head %.0f %.0f %.0f, feet %.0f %.0f %.0f, %u joints:", why,
+           dti_name(dti_of(e)).c_str(), (unsigned long)e, hp[0], hp[1], head.x, head.y, head.z, feet.x, feet.y, feet.z, count);
     for (uint32_t k = 0; joints && k < count && k < 64; ++k) {
         float w[4];
         if (!peek(joints + k * 0xc0 + 0x50, w, sizeof w)) break;
@@ -479,7 +502,7 @@ float slow_factor(uint64_t cam, const Level& lv) {
     for (uint32_t l = 0; l < lines && l < 64; ++l)
         for (uint64_t e = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; e && n < 4096; ++n, e = rd<uint64_t>(e + 0x20)) {
             const uint64_t cls = dti_of(e);
-            if (!is_a(cls, enemy) || !hostile(cls)) continue;
+            if (!is_a(cls, enemy) || !hostile(cls) || !alive(e)) continue;
             Vec head;
             if (!head_of(e, head)) continue;
             Vec d = head - pos;
@@ -541,7 +564,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
         next = 0;
         if (target) {
             log_target(target, "lock on");
-            printf("[aim] view bias %.2f / %.2f degrees (yaw / pitch)\n", g_bias_yaw * 57.2958f, g_bias_pitch * 57.2958f);
+            printf("[aim] view correction %.2f / %.2f degrees (yaw / pitch)\n", g_corr_yaw * 57.2958f, g_corr_pitch * 57.2958f);
             next_log = t + 1'000'000'000;
         }
     }
@@ -555,7 +578,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     float yaw, pitch;
     if (!still_there(target) || !peek(cam + 0x60, &pos, sizeof pos) || !head_of(target, head) ||
         !angles_to(pos, head, yaw, pitch)) {
-        printf("[aim] follow ends: the target is gone\n");
+        printf("[aim] follow ends: the target is gone or dead\n");
         target = 0;
         return;
     }
@@ -566,14 +589,13 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
         vel_pitch = 0.5f * vel_pitch + 0.5f * (pitch - prev_pitch) / dt;
     }
     if (t < snap_until && !player_turns) {  // snap: onto the head
-        measure_bias(cam);
-        aim_at(cam, target);
+        steer(cam, yaw, pitch);
         off_yaw = off_pitch = 0;
     } else if (player_turns) {
-        // The player adjusts: where they put the crosshair, relative to the head, is kept from now on
+        // The player adjusts: where they put the crosshair (the view itself), relative to the head, is kept from now on
         snap_until = 0;
-        off_yaw = wrap(rd<float>(cam + kYaw) + g_bias_yaw - yaw);
-        off_pitch = rd<float>(cam + kPitch) + g_bias_pitch - pitch;
+        float vy, vp;
+        if (view_angles(cam, vy, vp)) off_yaw = wrap(vy - yaw), off_pitch = vp - pitch;
         if (std::sqrt(off_yaw * off_yaw + off_pitch * off_pitch) > L.break_deg * kPiF / 180.0f) {
             printf("[aim] follow ends: the crosshair left the target\n");
             target = 0;
@@ -592,12 +614,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
                 return;
             }
         }
-        measure_bias(cam);
-        float ny = yaw + off_yaw + vel_yaw * kLeadS * L.follow - g_bias_yaw;
-        float np = pitch + off_pitch + vel_pitch * kLeadS * L.follow - g_bias_pitch;
-        np = np > 1.2f ? 1.2f : np < -1.2f ? -1.2f : np;
-        poke_float(cam + kYaw, wrap(ny));
-        poke_float(cam + kPitch, np);
+        steer(cam, yaw + off_yaw + vel_yaw * kLeadS * L.follow, pitch + off_pitch + vel_pitch * kLeadS * L.follow);
     }
     prev_t = t;
     if (t >= next_log) log_target(target, "on"), next_log = t + 1'000'000'000;

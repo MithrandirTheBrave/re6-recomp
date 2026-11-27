@@ -155,8 +155,9 @@ If the room isn't found:
 **"ExeFS not found" or wrong version?** Use the base 1.0.0 ExeFS (with `main` and `main.npdm`), not the update's.
 
 **Limits for now**
-- Base game 1.0.0 only; update data isn't read.
+- Base game 1.0.0 only; update data isn't read. Support for the 1.0.2 update (which adds motion aiming) is planned.
 - Local multiplayer only.
+- Left idle on the title screen, the attract sequence plays with sound but a black picture.
 - With fullscreen fit some 2D menu text is stretched sideways (about 11 % on a 16:10 screen).
 - In-game web pages (e.g. the privacy policy) don't open and are skipped; friends, Nintendo Account and rumble are stubs.
 - Your own mods, Lua scripts and cheat files (Mods & Cheats) haven't been tested much on this game. The release APK has

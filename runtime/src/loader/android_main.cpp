@@ -1049,6 +1049,7 @@ void android_main(android_app* app) {
     }
     g_cfg.exefs = rutas::get().exefs;
     g_cfg.nnsdk = "libnnsdk.so";
+    g_cfg.list_stubs = true;  // the imports left as stubs, listed once at start (a missing libc one cost RE6 its floors)
     // DEPURACIÓN: el vigilante interrumpe el hilo del juego cada 15 s para volcar su pila (un tirón y más de 100 líneas en
     // la SD cada vez): solo con <datos>/verbose_log.
     g_cfg.watchdog_seconds = access((g_data + "/verbose_log").c_str(), F_OK) == 0 ? 15 : 0;

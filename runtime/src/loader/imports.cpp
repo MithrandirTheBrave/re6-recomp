@@ -138,6 +138,7 @@ uint64_t resolve_import(const ElfSym& s, const Module* sdk) {
     }
     if (s.bind == STB_WEAK) {
         g_counts.weak++;
+        printf("  weak a 0: %s\n", s.name.c_str());  // (a handful, once at start: a call to one would crash)
         return 0;
     }
     if (s.type == STT_OBJECT) {

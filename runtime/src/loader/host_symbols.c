@@ -70,10 +70,10 @@ static const HostSymbol kSymbols[] = {
     // strerror_r: en C (sin _GNU_SOURCE) es la POSIX, que devuelve int como la de musl.
     S(memchr), S(memcmp), S(memcpy), S(memmove), S(memset), S(strcat), S(strchr), S(strcmp), S(strcpy),
     S(strcspn), S(strerror), S(strerror_r), S(strlen), S(strncat), S(strncmp), S(strncpy), S(strnlen),
-    S(strrchr), S(strspn), S(strstr), S(strtok), S(strcasecmp), S(strncasecmp), S(wcslen), S(wmemcpy),
+    S(strrchr), S(strspn), S(strpbrk), S(strstr), S(strtok), S(strtok_r), S(strcasecmp), S(strncasecmp), S(wcslen), S(wmemcpy),
 
     // towlower/towupper: bionic va a ICU fuera de ASCII; musl usa sus tablas de Unicode, mismo resultado.
-    S(isalnum), S(isalpha), S(isprint), S(isspace), S(isupper), S(tolower), S(toupper), S(towlower),
+    S(isalnum), S(isalpha), S(isprint), S(isspace), S(isupper), S(isxdigit), S(tolower), S(toupper), S(towlower),
     S(towupper), S(localeconv),
 
     // stdin/stdout/stderr son datos (FILE* de bionic): todo lo que reciba uno va a bionic.

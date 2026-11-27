@@ -755,6 +755,7 @@ public:
     static constexpr uint8_t kWatchAfter = 2;
     bool watch = false;
     bool lazy = true;  // stable ranges hashed less often (get)
+    bool off = false;  // <data>/no_vertex_cache (live, diagnosis): nothing cached, every range copied at each draw
     // RAM: el Adreno no tiene memoria propia. Tiene que caber lo que se dibuja en un frame: con 128 MB, en la
     // fábrica se vaciaba decenas de veces por frame (todo se volvía a copiar: 1 fps).
     static constexpr VkDeviceSize kArenaLimit = 384ull << 20;  // sin generaciones
@@ -777,7 +778,7 @@ public:
     // Devuelve la entrada vigente para [address, address+size), o nullptr si el rango es dinámico o
     // no cabe. index_type >= 0: índices (los de 8 bits se amplían a 16) y se guarda el índice máximo.
     const Entry* get(uint64_t address, size_t size, int index_type, uint64_t submit) {
-        if (!address || !size || size > kStagingChunk) return nullptr;
+        if (!address || !size || size > kStagingChunk || off) return nullptr;
         if (prof) prof->lookups++;
         Entry& e = entry(address, (uint64_t{static_cast<uint32_t>(index_type + 1)} << 56) | size);
         if (e.dynamic) return nullptr;
@@ -1115,6 +1116,7 @@ public:
     void dump_frame(Texture* presented);
     void finish_loading_capture(ResourceRef<Texture> presented, const VkRect2D& crop);
     void profile_frame();
+    void live_diagnosis();
 
 private:
     bool init();
@@ -2588,10 +2590,28 @@ private:
     // Skipped draws by why (the verbose log's draw line lists them): tess, multi, absurd_ind, absurd_dir, no_vs,
     // bindless, pass, pipeline, set, count_set, gpu_data, indices
     uint64_t skipped_why_[12] = {};
+    static constexpr const char* kSkipWhy[12] = {"tess", "multi", "absurd_ind", "absurd_dir", "no_vs", "bindless", "pass",
+                                                 "pipeline", "set", "count_set", "gpu_data", "indices"};
     void skip_draw(int why) {
         skipped_draws_++;
         skipped_why_[why]++;
+        if (frame_ == trace_frame_)  // (diagnosis: which traced draw was dropped, and why)
+            NVN_LOG("F   draw %llu NOT DRAWN: %s\n", static_cast<unsigned long long>(traced_draws_), kSkipWhy[why]);
     }
+    // <data>/log_skips (live, diagnosis): once a second, the draws of that second and the ones not drawn, by why.
+    uint64_t pending_skips_ = 0;  // a shader still translating (draw(): pending_stages)
+    // <data>/NIER_NO_CULL_RANGE "a b" (live, diagnosis): no culling for this frame's draws a..b-1 (to find one draw by
+    // halves); the file is read on the presenting thread (live_diagnosis), the draw numbers counted in draw().
+    std::atomic<uint64_t> cull_range_a_{0}, cull_range_b_{0};
+    uint64_t draw_frame_ = ~0ull, frame_draw_ = 0;
+    bool diag_no_cull_ = false;
+    // <data>/NIER_NO_CULL_IDX (live, diagnosis): index buffer addresses (hex, any separator); the draws of those meshes
+    // drawn without culling, whatever else is on screen. Written under g_mutex (live_diagnosis), read by draw() under it.
+    std::vector<uint64_t> cull_meshes_;
+    std::vector<uint64_t> cull_meshes_read_;  // (the presenting thread's copy)
+    std::chrono::steady_clock::time_point range_read_at_{};
+    uint64_t diag_draws_ = 0, diag_skipped_ = 0, diag_pending_ = 0, diag_why_[12] = {};
+    std::chrono::steady_clock::time_point diag_at_{};
 };
 
 // El desglose ordenado de más a menos (lo de menos de 0,5 ms no sale) y el resto sin medir (draws, dispatches, estado…).
@@ -5980,21 +6000,40 @@ void Executor::clear_depth_stencil(const cmd::ClearDepthStencil& c) {
 }
 
 void Executor::copy_texture(const cmd::CopyTexture& c) {
-    if (!c.src || !c.dst) return;
+    // Diagnosis (2026-11-28, RE6's menu background black): every copy of a traced frame, and the first copies given up
+    // (an early return here leaves the destination as it was: black if it never got anything).
+    const auto note = [&](const char* what) {
+        static int given_up = 0;
+        const bool traced = frame_ == trace_frame_;
+        if (!traced && (what[0] == 'c' || given_up++ >= 30)) return;  // ("copied": only in a traced frame)
+        const auto store = [](const ResourceRef<Texture>& t) {
+            return t ? static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(t->storage)) : 0ull;
+        };
+        NVN_LOG("%sCopyTexture %s: %#llx %ux%u fmt 0x%x (%d,%d %dx%d lvl %d) -> %#llx %ux%u fmt 0x%x (%d,%d %dx%d lvl %d)\n",
+                traced ? "F " : "", what, store(c.src), c.src ? c.src->desc.width : 0, c.src ? c.src->desc.height : 0,
+                c.src ? c.src->desc.format : 0, c.src_region.x, c.src_region.y, c.src_region.width, c.src_region.height,
+                transfer_level(c.src_view), store(c.dst), c.dst ? c.dst->desc.width : 0, c.dst ? c.dst->desc.height : 0,
+                c.dst ? c.dst->desc.format : 0, c.dst_region.x, c.dst_region.y, c.dst_region.width, c.dst_region.height,
+                transfer_level(c.dst_view));
+    };
+    if (!c.src || !c.dst) return note("given up: no source or destination");
     if (c.src == c.dst && c.src_region == c.dst_region && transfer_level(c.src_view) == transfer_level(c.dst_view) &&
-        transfer_base_layer(c.src_view) == transfer_base_layer(c.dst_view)) return;
+        transfer_base_layer(c.src_view) == transfer_base_layer(c.dst_view)) return note("skipped: onto itself");
     end_render_pass();
     targets_changed_ = true;
-    if (!ensure_image(*c.src, cmd_) || !ensure_image(*c.dst, cmd_)) return;
+    if (!ensure_image(*c.src, cmd_) || !ensure_image(*c.dst, cmd_)) return note("given up: no image");
     TextureCopyPlan plan;
-    if (!plan_texture_copy(c, plan) || (c.src == c.dst && plan.source == plan.destination)) return;
+    if (!plan_texture_copy(c, plan)) return note("given up: no plan");
+    if (c.src == c.dst && plan.source == plan.destination) return note("skipped: same range");
     const auto sr = plan.source.range(plan.aspects), dr = plan.destination.range(plan.aspects);
     flush_clears(c.src, &sr);
     flush_clears(c.dst, &dr);
-    if (!prepare_contents(*c.src, PriorContents::Preserve, true)) return;
-    if (c.dst != c.src && !prepare_contents(*c.dst, plan.replaces_destination ? PriorContents::Replace : PriorContents::Preserve, true)) return;
+    if (!prepare_contents(*c.src, PriorContents::Preserve, true)) return note("given up: source contents");
+    if (c.dst != c.src && !prepare_contents(*c.dst, plan.replaces_destination ? PriorContents::Replace : PriorContents::Preserve, true))
+        return note("given up: destination contents");
     Texture* src = c.src == c.dst && ranges_overlap(sr, dr) ? snapshot_texture(*c.src) : c.src.get();
-    if (!src) return;
+    if (!src) return note("given up: no snapshot");
+    note("copied");
     if (c.dst->desc.target == kTargetCube || c.dst->desc.target == kTargetCubeArray)
         note_cube_write(*c.dst, c.dst_view, "copia", c.src, 0, frame_);
     note_gpu_work();
@@ -7172,6 +7211,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     key.pass_depth = static_cast<uint32_t>(rp_depth_);
     key.topology = static_cast<uint32_t>(d.primitive);
     key.polygon = st_.polygon;
+    if (diag_no_cull_) key.polygon.cull_face = 0;  // diagnosis (live: a new key, a new pipeline): nothing culled
     key.depth_stencil = st_.depth_stencil;
     if (context.extended_dynamic_state) normalize_dynamic(key);  // (set per draw: see the dynamic state below)
     key.color = st_.color;
@@ -7179,6 +7219,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     // spare byte, so the same program gets a pixel shader that discards (alpha_variant). Without it the cut-outs were
     // solid, also in the shadow maps: the car's dashboard turned black every few frames in RE6's opening.
     key.color.pad = 0;
+    if (NVN_FLAG("no_alpha_test")) key.color.alpha_test = 8;  // <data>/no_alpha_test (live: a new key): cut-outs solid
     if (key.color.alpha_test >= 1 && key.color.alpha_test <= 7)
         key.color.pad = static_cast<uint8_t>(std::clamp(st_.alpha_ref, 0.0f, 1.0f) * 255.0f + 0.5f);
     key.masks = st_.masks;
@@ -7700,16 +7741,16 @@ void Executor::trace_draw(const cmd::Draw& d) {
         rts += " capa " + std::to_string(st_.rt.depth_view.base_layer);
     const auto& v = st_.viewport;
     const auto& ds = st_.depth_stencil;
-    NVN_LOG("F draw prim %d n %d inst %d idx %d | rt[%d]%s depth %p | vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f | sc %s %d,%d %ux%u\n",
-            d.primitive, d.count, d.instances, d.index_type, st_.rt.count, rts.c_str(), static_cast<void*>(st_.rt.depth),
+    NVN_LOG("F draw #%llu prim %d n %d inst %d idx %d | rt[%d]%s depth %p | vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f | sc %s %d,%d %ux%u\n",
+            static_cast<unsigned long long>(frame_draw_), d.primitive, d.count, d.instances, d.index_type, st_.rt.count, rts.c_str(), static_cast<void*>(st_.rt.depth),
             v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth, st_.scissor_set ? "on" : "off", st_.scissor.offset.x,
             st_.scissor.offset.y, st_.scissor.extent.width, st_.scissor.extent.height);
-    NVN_LOG("F   masks 0x%08x blend_en 0x%x b0 %d/%d/%d/%d eq %d | depth t%d w%d f%d sten %d | cull %d front %d mode %d | attribs %zu streams %zu | reinicio %d 0x%x | ms %d a2c %d atest %d\n",
+    NVN_LOG("F   masks 0x%08x blend_en 0x%x b0 %d/%d/%d/%d eq %d | depth t%d w%d f%d sten %d | cull %d front %d mode %d | attribs %zu streams %zu | reinicio %d 0x%x | ms %d a2c %d atest %d ref %.3f\n",
             st_.masks.masks, st_.color.blend_enable, st_.blend[0].src_rgb, st_.blend[0].dst_rgb, st_.blend[0].src_alpha,
             st_.blend[0].dst_alpha, st_.blend[0].eq_rgb, int(ds.depth_test), int(ds.depth_write), int(ds.depth_func),
             int(ds.stencil_test), st_.polygon.cull_face, st_.polygon.front_face, st_.polygon.polygon_mode,
             st_.attribs.size(), st_.streams.size(), int(st_.primitive_restart), st_.restart_index,
-            int(st_.multisample.samples), int(st_.multisample.alpha_to_coverage), int(st_.color.alpha_test));
+            int(st_.multisample.samples), int(st_.multisample.alpha_to_coverage), int(st_.color.alpha_test), st_.alpha_ref);
     for (size_t k = 0; k < st_.attribs.size(); k++)
         NVN_LOG("F   attrib %zu: formato 0x%x stream %d offset %d\n", k, st_.attribs[k].format, st_.attribs[k].stream,
                 st_.attribs[k].offset);
@@ -7846,12 +7887,20 @@ Staging::Alloc Executor::graphics_c0(VkDeviceSize size, VkDeviceSize alignment) 
 }
 
 void Executor::draw(const cmd::Draw& in) {
+    if (draw_frame_ != frame_) draw_frame_ = frame_, frame_draw_ = 0;
+    else frame_draw_++;
+    diag_no_cull_ = NVN_FLAG("no_cull") || (frame_draw_ >= cull_range_a_.load(std::memory_order_relaxed) &&
+                                            frame_draw_ < cull_range_b_.load(std::memory_order_relaxed)) ||
+                    (!cull_meshes_.empty() && in.index_address &&
+                     std::find(cull_meshes_.begin(), cull_meshes_.end(), in.index_address) != cull_meshes_.end());
     if (!st_.render_enabled) {
         if (frame_ == trace_frame_) prof_disabled_draws_++;
         return;
     }
     if (st_.pending_stages) {  // a shader of this program is still translating in the background (translate_or_queue)
         g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
+        pending_skips_++;
+        if (frame_ == trace_frame_) NVN_LOG("F   draw NOT DRAWN: shader still translating\n");
         return;
     }
     maybe_split();
@@ -8802,7 +8851,7 @@ void Executor::draw(const cmd::Draw& in) {
     }
     if (context.extended_dynamic_state) {
         const DepthStencilState& z = st_.depth_stencil;
-        ds.cull = vk_cull_mode(st_.polygon.cull_face);
+        ds.cull = diag_no_cull_ ? VK_CULL_MODE_NONE : vk_cull_mode(st_.polygon.cull_face);
         ds.front = st_.polygon.front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
         ds.depth_test = z.depth_test;
         ds.depth_write = z.depth_write;
@@ -12130,6 +12179,68 @@ void Executor::profile_frame() {
     prof_draws_ = draws_;
 }
 
+// Diagnosis (2026-11-27, a floor missing in RE6): the cache shortcuts switched in the game, no restart, and the draws not
+// drawn counted. <data>/no_vertex_cache, no_lazy_vertices, no_lazy_textures: on while the file is there (or set in mhr.ini).
+// watch_vertices stays as it was at the start (turning it on live would watch pages nobody set up).
+void Executor::live_diagnosis() {
+    // (called on the presenting thread: the executor's lock, taken only when something changes or is logged; this thread
+    // is the only one that writes these three)
+    const bool off = NVN_FLAG("no_vertex_cache"), lazy = !NVN_FLAG("no_lazy_vertices"), lazy_tex = !NVN_FLAG("no_lazy_textures");
+    if (const auto t = std::chrono::steady_clock::now(); t - range_read_at_ >= std::chrono::milliseconds(500)) {
+        range_read_at_ = t;
+        const char* data = getenv("NIER_DATA");
+        unsigned long long a = 0, b = 0;
+        if (FILE* f = fopen((std::string(data ? data : ".") + "/NIER_NO_CULL_RANGE").c_str(), "r")) {
+            if (fscanf(f, "%llu %llu", &a, &b) != 2) a = b = 0;
+            fclose(f);
+        }
+        if (a != cull_range_a_.load() || b != cull_range_b_.load()) NVN_LOG("diagnosis: no culling for draws %llu..%llu\n", a, b);
+        cull_range_a_.store(a);
+        cull_range_b_.store(b);
+        std::vector<uint64_t> meshes;
+        if (FILE* f = fopen((std::string(data ? data : ".") + "/NIER_NO_CULL_IDX").c_str(), "r")) {
+            char word[64];
+            while (fscanf(f, "%63s", word) == 1)
+                if (const uint64_t v = strtoull(word, nullptr, 16)) meshes.push_back(v);
+            fclose(f);
+        }
+        if (meshes != cull_meshes_read_) {
+            cull_meshes_read_ = meshes;
+            std::lock_guard lock(g_mutex);
+            cull_meshes_ = std::move(meshes);
+            NVN_LOG("diagnosis: no culling for %zu meshes\n", cull_meshes_.size());
+        }
+    }
+    const bool log = NVN_FLAG("log_skips");
+    const auto now = std::chrono::steady_clock::now();
+    const bool log_now = log && now - diag_at_ >= std::chrono::seconds(1);
+    if (off == buffer_cache_.off && lazy == buffer_cache_.lazy && lazy_tex == lazy_textures_ && !log_now) return;
+    std::lock_guard lock(g_mutex);
+    if (off != buffer_cache_.off || lazy != buffer_cache_.lazy || lazy_tex != lazy_textures_)
+        NVN_LOG("diagnosis: vertex cache %s, lazy vertices %s, lazy textures %s\n", off ? "off" : "on", lazy ? "on" : "off",
+                lazy_tex ? "on" : "off");
+    buffer_cache_.off = off;
+    buffer_cache_.lazy = lazy;
+    lazy_textures_ = lazy_tex;
+    if (!log_now) return;
+    diag_at_ = now;
+    std::string why;
+    for (int k = 0; k < 12; k++) {
+        if (const uint64_t n = skipped_why_[k] - diag_why_[k])
+            why += std::string(why.empty() ? "" : ", ") + kSkipWhy[k] + " " + std::to_string(n);
+        diag_why_[k] = skipped_why_[k];
+    }
+    NVN_LOG("skips: %llu draws in 1 s, %llu not drawn%s%s, %llu waiting for a shader; vertex cache %s, lazy vertices %s, "
+            "lazy textures %s, watch %s\n",
+            static_cast<unsigned long long>(draws_ - diag_draws_), static_cast<unsigned long long>(skipped_draws_ - diag_skipped_),
+            why.empty() ? "" : ": ", why.c_str(), static_cast<unsigned long long>(pending_skips_ - diag_pending_),
+            buffer_cache_.off ? "off" : "on", buffer_cache_.lazy ? "on" : "off", lazy_textures_ ? "on" : "off",
+            buffer_cache_.watch ? "on" : "off");
+    diag_draws_ = draws_;
+    diag_skipped_ = skipped_draws_;
+    diag_pending_ = pending_skips_;
+}
+
 void Executor::dump_frame(Texture* presented) {
     std::lock_guard lock(g_mutex);
     if (frame_ == trace_frame_ && ready_) {
@@ -12685,6 +12796,7 @@ void next_frame() {
     g_executor.frame_run_ns_ = 0;
     g_executor.frame_++;
     g_executor.profile_frame();
+    g_executor.live_diagnosis();
 }
 
 void debug_dump_frame(Texture* presented) { g_executor.dump_frame(presented); }

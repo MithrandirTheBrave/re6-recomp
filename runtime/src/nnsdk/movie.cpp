@@ -322,6 +322,10 @@ struct Decoder::Impl {
     FrameLayout layout;
     bool logged_first_frame = false;
     int decoded = 0, sent = 0, released = 0;  // DEPURACIÓN
+    // The end of the stream came out (output flag 4); the codec stopped (Stop: a stopped codec needs Configure again).
+    bool eos_out = false, stopped = false;
+    int id = 0, input_callbacks = 0;  // diagnosis (2026-11-28, every other title loop without frames)
+    int acq_in = 0, acq_out = 0;
 
     // Vídeo por software (FFmpeg): imita al codec asíncrono. Los índices de entrada y de salida son huecos propios.
     static constexpr int kSwIn = 4, kSwOut = 8;
@@ -451,6 +455,7 @@ void on_input(AMediaCodec*, void* user, int32_t index) {
     auto* d = static_cast<Impl*>(user);
     {
         std::lock_guard lock(d->m);
+        if (d->input_callbacks++ == 0) printf("[movie] decoder #%d: primera entrada libre (índice %d)\n", d->id, index);
         d->inputs.push_back(index);
         static int n = 0;
         if (++n <= 40) printf("[movie] on_input %d (índice %d, en cola %zu)\n", n, index, d->inputs.size());
@@ -473,6 +478,10 @@ void on_output(AMediaCodec*, void* user, int32_t index, AMediaCodecBufferInfo* i
             }
         }
         d->outputs.emplace_back(index, *info);
+        if ((info->flags & 4) && !d->eos_out) {  // AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM
+            d->eos_out = true;
+            printf("[movie] decoder #%d: fin de vídeo en la salida (%d frames)\n", d->id, d->decoded);
+        }
         static int n = 0;
         if (++n <= 40) printf("[movie] on_output %d (índice %d, t=%lld, flags %u)\n", n, index, static_cast<long long>(info->presentationTimeUs), info->flags);
         if (++d->decoded % 60 == 0)
@@ -501,7 +510,7 @@ void on_format(AMediaCodec*, void* user, AMediaFormat* format) {
 
 void on_error(AMediaCodec*, void* user, media_status_t error, int32_t, const char* detail) {
     auto* d = static_cast<Impl*>(user);
-    printf("[movie] error de MediaCodec %d: %s\n", error, detail ? detail : "");
+    printf("[movie] decoder #%d: error de MediaCodec %d: %s\n", d->id, error, detail ? detail : "");
     d->error = error;
     d->signal(d->events.error);
 }
@@ -512,12 +521,28 @@ static void trace(const char* what, int n) {  // DEPURACIÓN
     if (n <= 6 || n % 100 == 0) printf("[movie] %s #%d\n", what, n);
 }
 
-Decoder::Decoder(DecoderType, DecoderOutputFormat, DecoderMode, int) : impl_(new Impl) {}
+// The hardware decoders alive (with a codec): for the log (diagnosis, 2026-11-28: RE6's title loops).
+static std::mutex g_live_m;
+static std::vector<Decoder::Impl*> g_live;
+
+static std::atomic<int> g_decoder_ids{0};
+
+Decoder::Decoder(DecoderType, DecoderOutputFormat, DecoderMode, int) : impl_(new Impl) {
+    impl_->id = ++g_decoder_ids;
+    std::lock_guard live(g_live_m);
+    printf("[movie] decoder #%d creado (%zu con sesión de hardware vivos)\n", impl_->id, g_live.size());
+}
 
 Decoder::~Decoder() {
+    {
+        std::lock_guard live(g_live_m);
+        g_live.erase(std::remove(g_live.begin(), g_live.end(), impl_), g_live.end());
+        printf("[movie] decoder #%d destruido: %d frames, %d entradas, %d entradas libres, fin %d, parado %d\n", impl_->id,
+               impl_->decoded, impl_->sent, impl_->input_callbacks, impl_->eos_out, impl_->stopped);
+    }
     if (impl_->sw) movie_ff::sw_close(impl_->sw);
     if (impl_->codec) {
-        AMediaCodec_stop(impl_->codec);
+        if (!impl_->stopped) AMediaCodec_stop(impl_->codec);
         AMediaCodec_delete(impl_->codec);
     }
     delete impl_;
@@ -536,11 +561,12 @@ Status Decoder::Configure(MediaData* format) {
     // codec anterior vivo: es una sesión de vídeo por hardware con sus buffers, y sus callbacks seguían
     // metiendo índices viejos en las colas.
     if (impl_->codec) {
-        AMediaCodec_stop(impl_->codec);
+        if (!impl_->stopped) AMediaCodec_stop(impl_->codec);
         AMediaCodec_delete(impl_->codec);
         impl_->codec = nullptr;
         impl_->clear_queues();
     }
+    impl_->eos_out = impl_->stopped = false;
     if (impl_->sw) {
         movie_ff::sw_close(impl_->sw);
         impl_->sw = nullptr;
@@ -568,6 +594,12 @@ Status Decoder::Configure(MediaData* format) {
         printf("[movie] sin decoder por software: se usa MediaCodec\n");
     }
     static int failures = 0;
+    {
+        std::lock_guard live(g_live_m);
+        printf("[movie] decoder #%d: Configure %s; vivos:", impl_->id, type.c_str());
+        for (Impl* o : g_live) printf(" #%d(frames %d, fin %d, parado %d)", o->id, o->decoded, o->eos_out, o->stopped);
+        printf("\n");
+    }
     AMediaCodec* codec = AMediaCodec_createDecoderByType(type.c_str());
     if (!codec) {
         if (failures++ < 8) printf("[movie] no hay decoder para %s\n", type.c_str());
@@ -597,6 +629,10 @@ Status Decoder::Configure(MediaData* format) {
     AMediaCodecOnAsyncNotifyCallback callbacks{on_input, on_output, on_format, on_error};
     AMediaCodec_setAsyncNotifyCallback(codec, callbacks, impl_);
     impl_->codec = codec;
+    {
+        std::lock_guard live(g_live_m);
+        if (std::find(g_live.begin(), g_live.end(), impl_) == g_live.end()) g_live.push_back(impl_);
+    }
     char* name = nullptr;
     AMediaCodec_getName(codec, &name);
     printf("[movie] decoder %s listo (%s)\n", type.c_str(), name ? name : "?");
@@ -638,11 +674,14 @@ Status Decoder::Start() {
         return kOk;
     }
     media_status_t r = impl_->codec ? AMediaCodec_start(impl_->codec) : AMEDIA_ERROR_UNKNOWN;
+    printf("[movie] decoder #%d: Start -> %d\n", impl_->id, r);
     return from_media(r);
 }
 
 Status Decoder::Stop() {
-    if (impl_->codec) AMediaCodec_stop(impl_->codec);
+    printf("[movie] decoder #%d: Stop (frames %d)\n", impl_->id, impl_->decoded);
+    if (impl_->codec && !impl_->stopped) AMediaCodec_stop(impl_->codec);
+    impl_->stopped = impl_->codec != nullptr;  // (a stopped codec needs Configure again, which clears it)
     impl_->clear_queues();
     return kOk;
 }
@@ -659,6 +698,7 @@ Status Decoder::Flush() {
         return kOk;
     }
     if (!impl_->codec) return kError;
+    printf("[movie] decoder #%d: Flush (frames %d)\n", impl_->id, impl_->decoded);
     AMediaCodec_flush(impl_->codec);
     impl_->clear_queues();
     return from_media(AMediaCodec_start(impl_->codec));
@@ -668,6 +708,8 @@ Status Decoder::AcquireInputBufferIndex(int* index, int* remaining) {
     std::lock_guard lock(impl_->m);
     static int calls = 0, empty = 0;
     trace(impl_->inputs.empty() ? "AcquireInput vacío" : "AcquireInput", impl_->inputs.empty() ? ++empty : ++calls);
+    if (++impl_->acq_in <= 10)
+        printf("[movie] decoder #%d AcquireInput #%d: %s\n", impl_->id, impl_->acq_in, impl_->inputs.empty() ? "vacío" : "ok");
     if (impl_->inputs.empty()) {
         impl_->clear(impl_->events.input_available);
         return kTryAgain;
@@ -725,14 +767,20 @@ Status Decoder::SendInputBufferForDecode(int index, int offset, int size, long t
     if (!impl_->codec) return kError;
     if (impl_->sent++ < 40 || (flags & 4))
         printf("[movie] entrada %d: %d bytes t=%ld flags 0x%x\n", impl_->sent, size, time_us, flags);
-    return from_media(AMediaCodec_queueInputBuffer(impl_->codec, index, offset, size, time_us < 0 ? 0 : time_us,
-                                                   flags));
+    const media_status_t q = AMediaCodec_queueInputBuffer(impl_->codec, index, offset, size, time_us < 0 ? 0 : time_us, flags);
+    if (q != AMEDIA_OK) {
+        static int logged = 0;
+        if (logged++ < 20) printf("[movie] decoder #%d: queueInputBuffer(%d) -> %d\n", impl_->id, index, q);
+    }
+    return from_media(q);
 }
 
 Status Decoder::AcquireOutputBufferIndex(int* index, long* time_us, unsigned* flags, int* remaining) {
     std::lock_guard lock(impl_->m);
     static int calls = 0, empty = 0;
     trace(impl_->outputs.empty() ? "AcquireOutput vacío" : "AcquireOutput", impl_->outputs.empty() ? ++empty : ++calls);
+    if (++impl_->acq_out <= 10)
+        printf("[movie] decoder #%d AcquireOutput #%d: %s\n", impl_->id, impl_->acq_out, impl_->outputs.empty() ? "vacío" : "ok");
     if (impl_->outputs.empty()) {
         impl_->clear(impl_->events.output_available);
         return kTryAgain;
@@ -852,7 +900,12 @@ Status Decoder::ReleaseOutputBufferIndex(int index) {
     return impl_->codec ? from_media(AMediaCodec_releaseOutputBuffer(impl_->codec, index, false)) : kError;
 }
 
-Status Decoder::GetLastError() { return impl_->error == AMEDIA_OK ? kOk : from_media(impl_->error); }
+Status Decoder::GetLastError() {
+    const Status r = impl_->error == AMEDIA_OK ? kOk : from_media(impl_->error);
+    static std::atomic<int> logged{0};
+    if (r != kOk && logged++ < 20) printf("[movie] decoder #%d GetLastError -> %#x\n", impl_->id, static_cast<unsigned>(r));
+    return r;
+}
 
 Status Decoder::GetOutputBuffer(int index, Buffer* out, MediaData* format) {
     Status s = GetOutputBuffer(index, out);
@@ -987,6 +1040,7 @@ static void dump_boxes(const uint8_t* d, size_t n) {
 }
 
 struct Extractor::Impl {
+    int id = 0, calls = 0;  // diagnosis: every extractor's first calls and every error after (see note_call)
     AMediaExtractor* ex = nullptr;
     AMediaDataSource* data_source = nullptr;
     Source* source = nullptr;
@@ -1052,10 +1106,21 @@ struct Extractor::Impl {
 };
 
 // El tipo de contenedor (1-4) no hace falta: AMediaExtractor lo reconoce por el contenido.
-Extractor::Extractor(ContainerType) : impl_(new Impl) {}
-Extractor::Extractor(ContainerType, CacheSize) : impl_(new Impl) {}
+static std::atomic<int> g_extractor_ids{0};
+Extractor::Extractor(ContainerType) : impl_(new Impl) { impl_->id = ++g_extractor_ids; }
+Extractor::Extractor(ContainerType, CacheSize) : impl_(new Impl) { impl_->id = ++g_extractor_ids; }
+
+// Diagnosis (2026-11-28): an extractor's first dozen calls, and any that doesn't answer kOk, with what it answered.
+static Status note_call(Extractor::Impl* x, const char* what, Status r) {
+    if (++x->calls <= 12 || (r != kOk && x->calls < 100000)) {
+        static std::atomic<int> errors{0};
+        if (x->calls <= 12 || errors++ < 60) printf("[movie] extractor #%d %s #%d -> %#x\n", x->id, what, x->calls, static_cast<unsigned>(r));
+    }
+    return r;
+}
 
 Extractor::~Extractor() {
+    printf("[movie] extractor #%d destruido (%d llamadas)\n", impl_->id, impl_->calls);
     impl_->reset();
     delete impl_;
 }
@@ -1191,12 +1256,7 @@ Status Extractor::SeekTo_impl(long time_us) {
                                                                         : AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC;
     return from_media(AMediaExtractor_seekTo(impl_->ex, time_us, mode));
 }
-Status Extractor::SeekTo(long time_us) {
-    Status r = SeekTo_impl(time_us);
-    static std::atomic<int> n{0};
-    if (n++ < 20) printf("[movie] Extractor::SeekTo #%d -> %#x\n", n.load(), static_cast<unsigned>(r));
-    return r;
-}
+Status Extractor::SeekTo(long time_us) { return note_call(impl_, "SeekTo", SeekTo_impl(time_us)); }
 
 
 // La pista de la próxima muestra; al acabarse todas, fin de stream (el juego lo manda entonces a los
@@ -1214,12 +1274,7 @@ Status Extractor::GetTrackIndexForAvailableData_impl(size_t* index) {
     *index = track;
     return kOk;
 }
-Status Extractor::GetTrackIndexForAvailableData(size_t* index) {
-    Status r = GetTrackIndexForAvailableData_impl(index);
-    static std::atomic<int> n{0};
-    if (n++ < 20) printf("[movie] Extractor::GetTrackIndexForAvailableData #%d -> %#x\n", n.load(), static_cast<unsigned>(r));
-    return r;
-}
+Status Extractor::GetTrackIndexForAvailableData(size_t* index) { return note_call(impl_, "GetTrackIndexForAvailableData", GetTrackIndexForAvailableData_impl(index)); }
 
 
 // La muestra actual al principio del buffer (NuMediaExtractor::readSampleData deja el rango en [0, tamaño]).
@@ -1248,12 +1303,7 @@ Status Extractor::Read_impl(Buffer* out) {
     out->SetRange(0, static_cast<int>(n));
     return kOk;
 }
-Status Extractor::Read(Buffer* out) {
-    Status r = Read_impl(out);
-    static std::atomic<int> n{0};
-    if (n++ < 20) printf("[movie] Extractor::Read #%d -> %#x\n", n.load(), static_cast<unsigned>(r));
-    return r;
-}
+Status Extractor::Read(Buffer* out) { return note_call(impl_, "Read", Read_impl(out)); }
 
 
 Status Extractor::Advance_impl() {
@@ -1261,12 +1311,7 @@ Status Extractor::Advance_impl() {
     if (!impl_->ex) return kError;
     return AMediaExtractor_advance(impl_->ex) ? kOk : kEndOfStream;
 }
-Status Extractor::Advance() {
-    Status r = Advance_impl();
-    static std::atomic<int> n{0};
-    if (n++ < 20) printf("[movie] Extractor::Advance #%d -> %#x\n", n.load(), static_cast<unsigned>(r));
-    return r;
-}
+Status Extractor::Advance() { return note_call(impl_, "Advance", Advance_impl()); }
 
 
 Status Extractor::GetSampleTime_impl(long* time_us) {
@@ -1282,12 +1327,7 @@ Status Extractor::GetSampleTime_impl(long* time_us) {
     *time_us = t;
     return kOk;
 }
-Status Extractor::GetSampleTime(long* time_us) {
-    Status r = GetSampleTime_impl(time_us);
-    static std::atomic<int> n{0};
-    if (n++ < 20) printf("[movie] Extractor::GetSampleTime #%d -> %#x\n", n.load(), static_cast<unsigned>(r));
-    return r;
-}
+Status Extractor::GetSampleTime(long* time_us) { return note_call(impl_, "GetSampleTime", GetSampleTime_impl(time_us)); }
 
 
 Status Extractor::GetSampleMetaData_impl(MediaData* out) {
