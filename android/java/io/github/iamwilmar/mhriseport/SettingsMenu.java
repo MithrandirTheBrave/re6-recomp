@@ -1977,6 +1977,8 @@ final class SettingsMenu {
         flag(tr("Unlimited health", "无限生命"), tr("Health stays full (you and your partner).", "生命值保持全满（你和搭档）。"), "re6_cheat_health", false);
         flag(tr("Unlimited stamina", "无限体力"), tr("Stamina stays full: melee and dodges without running out.", "体力保持全满，体术和闪避不会耗尽。"), "re6_cheat_stamina", false);
         flag(tr("Enemies can't grab", "敌人不会抓人"), tr("Zombies and others don't grab you.", "僵尸等敌人不会抓住你。"), "re6_cheat_nograb", false);
+        header(tr("Extra Content", "额外内容"));
+        flag(tr("Clock doesn't run down", "倒计时不减少"), tr("The countdown in The Mercenaries and the other Extra Content modes stops going down; time bonuses still add to it. Leave the stage from the pause menu when you are done.", "佣兵模式等额外内容里的倒计时不再减少，捡到的加时仍然会加上。打完需要从暂停菜单退出关卡。"), "re6_cheat_time", false);
         note(tr("Weapon and grab cheats: the community's Atmosphere codes for this game version (switch-cheats-db). Health "
                 + "and stamina: offsets from the community's codes by xtatu, ZiT866, gamerjin and Marloondx.",
                 "武器和防抓取：来自社区为本游戏版本制作的 Atmosphere 金手指（switch-cheats-db）。生命和体力：使用了 xtatu、ZiT866、gamerjin、Marloondx 金手指中的数据位置。"));

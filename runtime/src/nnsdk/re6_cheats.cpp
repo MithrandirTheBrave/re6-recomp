@@ -62,6 +62,7 @@ CodePatch g_patches[] = {
 };
 
 uint64_t g_main = 0;
+uint32_t g_game_man = 0;  // where sGameMan's instance pointer is, in main (re6_version.h)
 
 template <class T> bool peek(uint64_t addr, T& out) {  // (a unit freed meanwhile reads as nothing, no crash)
     if (addr < 0x10000) return false;
@@ -183,9 +184,40 @@ void apply_values(bool health, bool stamina, bool ammo) {
     fflush(stdout);
 }
 
+// Extra Content's clock doesn't run down (re6_cheat_time). The seconds left are a float kept twice in sGameMan, at
+// +0x3df0 and +0x4698 (found 2026-11-29, game 1.0.2, The Mercenaries: both went 83.87, 80.86, 77.83 in snapshots 3 s
+// apart; nothing else in sGameMan's 36560 bytes went down with the time. sGameMan's instance: its DTI + 0x38). Ten times
+// a second: what it has gone down by is put back; when it has gone up (a time bonus) or is another clock altogether
+// (5 s or more below: a new game), that is the time held from then on. Left alone unless the two are the same sensible
+// number: no clock running, or not the fields they are in 1.0.2 (1.0.0's are taken to be the same, untried).
+void hold_time() {
+    static float held = 0;
+    static bool logged = false;
+    uint64_t gm = 0;
+    float a = 0, b = 0;
+    if (!g_game_man || !peek(g_main + g_game_man, gm) || !peek(gm + 0x3df0, a) || !peek(gm + 0x4698, b) ||
+        !std::isfinite(a) || a != b || a <= 0.0f || a > 36000.0f) {
+        held = 0;
+        return;
+    }
+    if (held <= 0.0f || a > held || a < held - 5.0f) {
+        held = a;
+        if (!logged) printf("[re6 cheats] the clock is held from %.1f s (sGameMan %#lx)\n", a, (unsigned long)gm);
+        logged = true;
+        fflush(stdout);
+        return;
+    }
+    if (a < held) {
+        uint32_t bits;
+        memcpy(&bits, &held, 4);
+        cheat_write(gm + 0x3df0, bits, 4);
+        cheat_write(gm + 0x4698, bits, 4);
+    }
+}
+
 void loop() {
     int tick = 0;
-    bool health = false, stamina = false, ammo = false;
+    bool health = false, stamina = false, ammo = false, time = false;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (tick++ % 10 == 0) {  // the switches, once a second
@@ -193,8 +225,10 @@ void loop() {
             health = ini::on("re6_cheat_health");
             stamina = ini::on("re6_cheat_stamina");
             ammo = ini::on("re6_cheat_ammo");
+            time = ini::on("re6_cheat_time");
         }
         if (health || stamina || ammo) apply_values(health, stamina, ammo);
+        if (time) hold_time();
     }
 }
 
@@ -204,6 +238,7 @@ void start_re6_cheats(const NnsdkHost& host) {
     const Re6Version* ver = re6_version(host);
     if (!ver) return;
     g_main = reinterpret_cast<uint64_t>(host.main_base);
+    g_game_man = ver->game_man;
     for (CodePatch& p : g_patches) {
         p.offset = ver->*p.site;
         const uint32_t now = *reinterpret_cast<const uint32_t*>(g_main + p.offset);
