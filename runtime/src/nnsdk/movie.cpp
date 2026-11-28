@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -203,6 +204,26 @@ void set_string(MediaData* d, const char* key, const char* v) {
     value.s = v;
 }
 
+// "nv12-colorspace": the YUV→RGB matrix the game draws a video's frames with (main+0x12fa454 picks one of four by
+// it, 0–4). The game reads it from the track's format when it opens the video (into its decoder object, +0x430) and
+// from the decoder's output format. Without the key it keeps -1, a shader combination its package doesn't have, and
+// the video plays black. Only 2 has its combination in the package (tested on the intro: 0, 1 and 3 stay black too).
+// DEBUG: <data>/movie_colorspace overrides the value.
+void set_colorspace(MediaData* d, AMediaFormat* f) {
+    int32_t colorspace = 2;
+    if (const char* data = getenv("NIER_DATA")) {
+        if (FILE* file = fopen((std::string(data) + "/movie_colorspace").c_str(), "r")) {
+            if (fscanf(file, "%d", &colorspace) != 1) colorspace = 2;
+            fclose(file);
+        }
+    }
+    set_int(d, "nv12-colorspace", colorspace);
+    int32_t standard = 0, range = 0;
+    AMediaFormat_getInt32(f, "color-standard", &standard);
+    AMediaFormat_getInt32(f, "color-range", &range);
+    printf("[movie] nv12-colorspace %d (color-standard %d, color-range %d)\n", colorspace, standard, range);
+}
+
 // Lo que el juego lee del formato de salida (main+0xa689cc): enteros, el rectángulo "crop" y las
 // claves nv12-* que añade la librería de Nintendo (posición y stride de los planos Y y UV dentro del
 // buffer; sin ellas el juego copia el plano UV desde un puntero basura).
@@ -222,6 +243,7 @@ void fill_from(MediaData* d, AMediaFormat* f) {
     set_int(d, "nv12-y-stride", stride);
     set_int(d, "nv12-uv-offset", stride * slice);
     set_int(d, "nv12-uv-stride", stride);
+    set_colorspace(d, f);
     int32_t l, t, r, b;
     if (AMediaFormat_getRect(f, "crop", &l, &t, &r, &b)) {
         MediaData::Value& value = d->store_->values["crop"];
@@ -1217,6 +1239,8 @@ Status Extractor::GetTrackConfiguration(int index, MediaData* out) {
         if (!f) return kError;
         out->Clear();
         out->store_->format = f;
+        const char* mime = nullptr;
+        if (AMediaFormat_getString(f, "mime", &mime) && mime && strncmp(mime, "video/", 6) == 0) set_colorspace(out, f);
         return kOk;
     }
     if (!impl_->ex) return kError;
@@ -1224,6 +1248,8 @@ Status Extractor::GetTrackConfiguration(int index, MediaData* out) {
     if (!f) return kError;
     out->Clear();
     out->store_->format = f;
+    const char* mime = nullptr;
+    if (AMediaFormat_getString(f, "mime", &mime) && mime && strncmp(mime, "video/", 6) == 0) set_colorspace(out, f);
     return kOk;
 }
 

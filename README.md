@@ -116,8 +116,9 @@ Tap the gear. Tabs along the top: **Controls**, **Graphics & Audio**, **Gameplay
   - **Aim assist** (off / weak / medium / strong): raising the gun snaps the crosshair to the nearest enemy's head and
     follows it; you can still adjust with the stick, and moving well off it lets go. The crosshair also slows on an
     enemy. The strength sets the snap's reach (10° / 20° / 35°) and how much it slows.
-  - **Cheats**: unlimited ammo, rapid fire, one-hit kills, hit anywhere, unlimited health, unlimited stamina, enemies
-    can't grab. Only on this device; turn them off for online play.
+  - **Cheats**: unlimited ammo, rapid fire, one-hit kills, unlimited health, unlimited stamina, enemies can't grab.
+    Only on this device; turn them off for online play. One-hit kills makes any damage lethal, so a falling body can
+    take out the enemies it brushes and crowds die in a chain.
   - Save export (Switch / Eden).
 - **Controls**: layout, edit layout, aim sensitivity, floating stick, function icons, controller settings.
 - **System**: GPU driver, menu language (English / 简体中文) and colours, performance and debug options.
@@ -157,7 +158,6 @@ If the room isn't found:
 **Limits for now**
 - Base game 1.0.0 only; update data isn't read. Support for the 1.0.2 update (which adds motion aiming) is planned.
 - Local multiplayer only.
-- Left idle on the title screen, the attract sequence plays with sound but a black picture.
 - With fullscreen fit some 2D menu text is stretched sideways (about 11 % on a 16:10 screen).
 - In-game web pages (e.g. the privacy policy) don't open and are skipped; friends, Nintendo Account and rumble are stubs.
 - Your own mods, Lua scripts and cheat files (Mods & Cheats) haven't been tested much on this game. The release APK has

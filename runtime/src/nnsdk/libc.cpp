@@ -33,6 +33,7 @@ void apply_re6_display(const NnsdkHost& host);      // re6_display.cpp
 void start_sampler();                               // sampler.cpp (DEBUG)
 void start_re6_aim(const NnsdkHost& host);         // re6_aim.cpp
 void start_re6_cheats(const NnsdkHost& host);      // re6_cheats.cpp
+void start_re6_probe(const NnsdkHost& host);       // re6_probe.cpp (debug: call counts)
 }
 
 extern "C" void nnsdk_attach(const NnsdkHost* host) {
@@ -42,6 +43,7 @@ extern "C" void nnsdk_attach(const NnsdkHost* host) {
     nnsdk::start_sampler();
     nnsdk::start_re6_aim(g_host);
     nnsdk::start_re6_cheats(g_host);
+    nnsdk::start_re6_probe(g_host);
 }
 
 // El crt0 de cada módulo la llama desde DT_INIT con sus tablas; si no devuelve 1, el

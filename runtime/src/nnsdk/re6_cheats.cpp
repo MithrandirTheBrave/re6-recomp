@@ -2,9 +2,12 @@
 //
 // Code patches (one instruction each, main 1.0.0 / build 2a797a895c35383b): turned on, the instruction is replaced;
 // turned off, the one that was there is put back. The addresses come from the community's Atmosphere cheats for this
-// build (switch-cheats-db: "rapid fire", "ZOMB NO grab", "1p all enermy hit kill", "hitanywhere mode"). (Its "inf
-// reload all ammo", a ret at main+0xb285f0, isn't used: that function returns the current weapon's ammo, and a bare
-// ret returns the low half of a pointer instead, which here is negative: no ammo, the gun won't fire.)
+// build (switch-cheats-db: "rapid fire", "ZOMB NO grab", "1p all enermy hit kill"). (Its "inf reload all ammo", a ret
+// at main+0xb285f0, isn't used: that function returns the current weapon's ammo, and a bare ret returns the low half of
+// a pointer instead, which here is negative: no ammo, the gun won't fire. Nor its "hitanywhere mode", a ret at
+// main+0x3ffe00: that function places every character's hit and attack spheres on their joints, so with it gone the
+// spheres stay wherever they were: enemies hit the player from anywhere and keep hitting, one shot kills several, and
+// invisible walls appear. Removed 2026-11-28.)
 //
 // Character values, on every player character on sUnit's lines (this device's player and its partner), ten times a
 // second: health (u16 current, u16 max at +0x1368: current set to max), stamina (float at +0x2f38, set to 800) and
@@ -47,12 +50,13 @@ struct CodePatch {
     bool on = false;
 };
 
-// (the instructions: ret, fmov s0, wzr, nop)
+// (the instructions: fmov s0, wzr; nop)
 CodePatch g_patches[] = {
     {"re6_cheat_rapid", 0x01097134, 0x1e27f000},     // rapid fire
     {"re6_cheat_nograb", 0x0101f004, 0xd503201f},    // enemies can't grab
-    {"re6_cheat_onehit", 0x00970cc8, 0xd503201f},    // one hit kills (the player's shots)
-    {"re6_cheat_hitany", 0x003ffe00, 0xd65f03c0},    // hit anywhere
+    // One hit kills: any damage at all, to any character (main+0x970cc8: "health still >= 1: alive" is skipped), so a
+    // falling body brushing an enemy kills it too and crowds die in a chain. Kept as it is (the user's choice, 2026-11-28).
+    {"re6_cheat_onehit", 0x00970cc8, 0xd503201f},
 };
 
 uint64_t g_main = 0;

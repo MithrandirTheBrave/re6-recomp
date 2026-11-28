@@ -108,7 +108,9 @@ void loop() {
             fclose(f);
         }
         unlink(flag.c_str());
-        const int tid = find_thread(name);
+        // (a number: that thread id; the game's main thread shares its name with Android's own threads)
+        const int tid = !name.empty() && name.find_first_not_of("0123456789") == std::string::npos ? atoi(name.c_str())
+                                                                                                    : find_thread(name);
         if (!tid) {
             printf("[sampler] no thread '%s'\n", name.c_str());
             continue;

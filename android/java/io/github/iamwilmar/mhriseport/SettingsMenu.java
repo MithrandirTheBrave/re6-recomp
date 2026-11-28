@@ -1972,8 +1972,7 @@ final class SettingsMenu {
         header(tr("Weapons", "武器"));
         flag(tr("Unlimited ammo", "无限弹药"), tr("Guns stay loaded: each shot is put back (you and your partner). Grenades aren't affected.", "枪的弹匣保持满：每射一发就补回一发（你和搭档），不用换弹。手雷等投掷物不受影响。"), "re6_cheat_ammo", false);
         flag(tr("Rapid fire", "快速射击"), tr("Guns fire as fast as you press.", "按多快就射多快。"), "re6_cheat_rapid", false);
-        flag(tr("One-hit kills", "一击必杀"), tr("Enemies go down in one hit.", "敌人一击即倒。"), "re6_cheat_onehit", false);
-        flag(tr("Hit anywhere", "打哪都中"), tr("Shots count wherever they land.", "子弹打在哪里都算命中。"), "re6_cheat_hitany", false);
+        flag(tr("One-hit kills", "一击必杀"), tr("Any hit is lethal, even a falling body brushing an enemy: crowds can die in a chain.", "任何一下伤害都致命，倒下的尸体碰到敌人也算，敌人扎堆时会连锁死亡。"), "re6_cheat_onehit", false);
         header(tr("Character", "角色"));
         flag(tr("Unlimited health", "无限生命"), tr("Health stays full (you and your partner).", "生命值保持全满（你和搭档）。"), "re6_cheat_health", false);
         flag(tr("Unlimited stamina", "无限体力"), tr("Stamina stays full: melee and dodges without running out.", "体力保持全满，体术和闪避不会耗尽。"), "re6_cheat_stamina", false);

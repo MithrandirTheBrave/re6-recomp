@@ -3,10 +3,10 @@
 // the same setting).
 //
 // (x2 to x6.) A stage's archive (nativeNXx64/arc/NX/sNNNN.arc, or sNNNNSoft.arc for Mercenaries and the like) is made again the
-// first time the game opens it, into <data>/cache/enemies_xN/, and that copy is what the game reads from then on:
+// first time the game opens it, into <data>/cache/enemies_v4_xN/, and that copy is what the game reads from then on:
 // - its enemy sets (rSetInfo, type 0x15302ef4, "..._emNN": set group NN) get each common enemy (common_enemy: not
-//   bosses, allies, civilians, corpses, event characters, nor those that can't die) N-1 more times, with the next
-//   free IDs, a step aside;
+//   bosses, allies, civilians, corpses, event characters, nor those that can't die) N-1 more times, a step aside, as
+//   far as the group's free IDs (0 to 31) go;
 // - its FSMs (type 0x66b45610) that name set enemies one by one (a unit reference: mType 2, mNo0 the group, mNo1 the
 //   ID) get the copies named after each original, so whatever spawns, moves or counts that enemy does its copies too
 //   (a "kill them all" check then waits for the copies as well); actions that spawn a whole group take the copies as
@@ -317,16 +317,24 @@ bool common_enemy(const std::string& unit, const std::string& name) {
     return true;
 }
 
-// A set file: each common enemy n-1 more times. False if nothing changed.
-bool more_in_set(Xfs& x, int group, int n, Copies& copies, int& added) {
+// A set file: each common enemy n-1 more times, as far as the group has room. False if nothing changed.
+// A group holds IDs 0 to 31 only: no stage of the game goes past 31 (nor past group 31), and the engine keeps a set
+// enemy's state by its ID modulo 32, so a copy with ID 32 + k was the same enemy as ID k: killing one killed the other
+// (seen in Mercenaries at x3, 2026-11-28). The copies take the group's free IDs, one round at a time (every enemy's
+// first copy, then every second one...), so a full group gets fewer copies, spread over its enemies.
+constexpr int32_t kIdsPerGroup = 32;
+bool more_in_set(Xfs& x, int group, int n, Copies& copies, int& added, int& left_out) {
     auto* infos = field(x, x.root.get(), "mSetInfos");
     if (!infos) return false;
-    int32_t next = 0;
+    std::vector<bool> used(kIdsPerGroup);
     for (Value& v : *infos) {
         int32_t id;
-        if (v.obj && get_int(x, v.obj.get(), "mID", id)) next = std::max(next, id + 1);
+        if (v.obj && get_int(x, v.obj.get(), "mID", id) && id >= 0 && id < kIdsPerGroup) used[id] = true;
     }
-    std::vector<Value> extra;
+    std::vector<int32_t> free_ids;
+    for (int32_t id = 0; id < kIdsPerGroup; ++id)
+        if (!used[id]) free_ids.push_back(id);
+    std::vector<std::pair<Obj*, int32_t>> originals;  // (the common enemies, their IDs)
     for (Value& v : *infos) {
         Obj* si = v.obj.get();
         int32_t id;
@@ -336,11 +344,21 @@ bool more_in_set(Xfs& x, int group, int n, Copies& copies, int& added) {
         int32_t no_dead = 0, npc = 0;
         if (!info || !common_enemy(text(x, si, "mUnitClass"), text(x, info, "mName"))) continue;
         if ((get_int(x, info, "mIsNoDead", no_dead) && no_dead) || (get_int(x, info, "mNpcStatus", npc) && npc)) continue;
-        for (int k = 1; k < n; ++k) {
+        originals.emplace_back(si, id);
+    }
+    std::vector<Value> extra;
+    size_t next = 0;
+    for (int k = 1; k < n; ++k) {
+        for (auto [si, id] : originals) {
+            if (next == free_ids.size()) {
+                ++left_out;
+                continue;
+            }
+            const int32_t nid = free_ids[next++];
             Value c;
             c.is_obj = true;
             c.obj = clone(si);
-            set_int(x, c.obj.get(), "mID", next);
+            set_int(x, c.obj.get(), "mID", nid);
             Obj* ci = (*field(x, c.obj.get(), "mpInfo"))[0].obj.get();
             float pos[4];
             if (get(x, ci, "mPosition", pos)) {  // (a step aside: around the original, 35 cm out; 60 from x4)
@@ -349,7 +367,7 @@ bool more_in_set(Xfs& x, int group, int n, Copies& copies, int& added) {
                 pos[2] += r * std::sin(a);
                 set_bytes(x, ci, "mPosition", pos, sizeof pos);
             }
-            copies[{group, id}].push_back(next++);
+            copies[{group, id}].push_back(nid);
             extra.push_back(std::move(c));
             ++added;
         }
@@ -454,14 +472,14 @@ std::vector<uint8_t> more_enemies(const std::vector<uint8_t>& arc, int n, std::s
     static const std::regex set_name(R"(_em(\d+)$)");
     Copies copies;
     std::map<int, std::vector<uint8_t>> changed;
-    int added = 0, groups = 0;
+    int added = 0, groups = 0, left_out = 0;
     std::vector<uint8_t> raw;
     for (int i = 0; i < count; ++i) {
         std::smatch m;
         if (es[i].type != 0x15302ef4 || !std::regex_search(es[i].name, m, set_name)) continue;
         Xfs x;
         if (!inflate_entry(arc, es[i], raw) || !parse(raw, x)) continue;
-        if (more_in_set(x, std::stoi(m[1]), n, copies, added)) changed[i] = write(x), ++groups;
+        if (more_in_set(x, std::stoi(m[1]), n, copies, added, left_out)) changed[i] = write(x), ++groups;
     }
     if (copies.empty()) return {};
     int fsms = 0;
@@ -499,7 +517,7 @@ std::vector<uint8_t> more_enemies(const std::vector<uint8_t>& arc, int n, std::s
         memcpy(&out[8 + i * 80 + 76], &at, 4);
     }
     log = std::to_string(added) + " enemies added in " + std::to_string(groups) + " sets, " + std::to_string(fsms) +
-          " FSMs naming them";
+          " FSMs naming them" + (left_out ? ", " + std::to_string(left_out) + " left out (groups full: 32 IDs each)" : "");
     return out;
 }
 
@@ -536,7 +554,7 @@ std::string re6_enemy_file(const std::string& rest, const std::string& host) {
     if (rest.compare(0, 20, "nativeNXx64/arc/NX/s") != 0 || !std::regex_match(rest, m, stage)) return host;
     const int n = multiplier();
     if (n < 2) return host;
-    const std::string dir = ini::data_dir() + "/cache", sub = dir + "/enemies_v3_x" + std::to_string(n);  // (v3: change it when the rules change)
+    const std::string dir = ini::data_dir() + "/cache", sub = dir + "/enemies_v4_x" + std::to_string(n);  // (v4: change it when the rules change)
     const std::string out = sub + "/" + m[1].str(), none = out + ".none";
     struct stat src, dst;
     if (stat(host.c_str(), &src) != 0) return host;

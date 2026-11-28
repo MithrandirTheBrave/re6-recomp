@@ -40,6 +40,7 @@ add_library(nnsdk SHARED
   src/nnsdk/re6_extra.cpp
   src/nnsdk/re6_aim.cpp
   src/nnsdk/re6_cheats.cpp
+  src/nnsdk/re6_probe.cpp
   src/nnsdk/re6_enemies.cpp
   src/nnsdk/re6_display.cpp
   src/nnsdk/sampler.cpp
