@@ -12694,6 +12694,16 @@ public:
         return queued_;
     }
     // true si el envío ya se reprodujo y la GPU lo terminó (o termina antes del plazo).
+    //
+    // <data>/early_sync (live, off by default; 2026-11-28): the GPU has only to have finished the frame BEFORE this
+    // submit's. A game that waits for its frame's sync before it goes on with the next one (RE6, once a frame) made the
+    // frame a chain: replaying it here (8.1 ms in a busy place, on a Legion Y700 in its balanced mode), then what the GPU
+    // still had of it (2.4 ms), then the next frame's commands: 90 fps with no thread and no GPU busy all the time (the
+    // game's thread 5.3 ms of each frame in this wait, NvnSubmit idle 27 % of it). With the switch the game goes on once
+    // its frame is replayed and on Vulkan's queue, while the GPU ends it: the frame is the longest of the three, not
+    // their sum. Still at most one frame behind (the wait is for the frame before, not for nothing). What the game's
+    // memory holds is safe: replaying copies all it reads of it. What the GPU writes back for the CPU (the counters of
+    // ReportCounter: RE6 asks for 4 a frame) is in the game's memory a frame later than the game expects.
     bool wait(uint64_t ticket, uint64_t timeout_ns) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(std::min<uint64_t>(timeout_ns, 1ull << 62));
         uint64_t gpu = 0;
@@ -12702,6 +12712,8 @@ public:
             if (!done_cv_.wait_until(lock, deadline, [&] { return done_ >= ticket; })) return false;
             auto it = gpu_submit_.lower_bound(ticket);  // los viejos se olvidan: uno posterior también vale
             gpu = it != gpu_submit_.end() ? it->second : gpu_submit_.empty() ? 0 : gpu_submit_.rbegin()->second;
+            // (its own frame was presented already: the one before that; else the last one presented)
+            if (gpu && NVN_FLAG("early_sync")) gpu = frame_gpu_[0] >= gpu ? frame_gpu_[1] : frame_gpu_[0];
         }
         if (!gpu) return true;
         const auto now = std::chrono::steady_clock::now();
@@ -12786,6 +12798,8 @@ private:
                 nvn::present(*job.window, job.index);
                 lock.lock();
                 presents_pending_--;
+                frame_gpu_[1] = frame_gpu_[0];  // (early_sync: where each of the last two frames ended on Vulkan's queue)
+                frame_gpu_[0] = g_executor.last_submit();
             } else {
                 run(job.lists, job.ticket, job.host_sync);
                 lock.lock();
@@ -12801,6 +12815,7 @@ private:
     std::deque<std::pair<uint64_t, CommandList*>> garbage_;  // (último ticket encolado al soltarla, lista)
     std::map<uint64_t, uint64_t> gpu_submit_;                 // ticket -> envío de Vulkan
     uint64_t queued_ = 0, done_ = 0, checks_ = 0;
+    uint64_t frame_gpu_[2] = {0, 0};  // the last Vulkan submit at the last present, and at the one before
     int presents_pending_ = 0;
     bool busy_ = false, sync_mode_ = false, started_ = false;
 };
