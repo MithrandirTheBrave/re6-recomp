@@ -7,7 +7,9 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <optional>
 #include <condition_variable>
 #include <cmath>
 #include <cstring>
@@ -101,6 +103,8 @@ bool init_presenter(nvn::VkContext& c) {
     return false;
 }
 
+bool g_prerotate_applied = false;  // EXPERIMENT: what build_swapchain saw of prerotate_test
+
 bool build_swapchain(nvn::Window& w) {
     nvn::VkContext* c = nvn::vk();
     if (!c || !init_presenter(*c)) return false;
@@ -126,6 +130,15 @@ bool build_swapchain(nvn::Window& w) {
     w.extent = caps.currentExtent;
     VkSurfaceTransformFlagBitsKHR transform = caps.currentTransform;
     if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    // EXPERIMENT (2026-11-28, <data>/prerotate_test, live: the swapchain is rebuilt): the swapchain in the panel's own
+    // orientation, as if we turned the picture ourselves, to measure what the compositor's turning costs (a Legion Y700's
+    // panel is portrait: its composer refuses to turn an RGBA layer and SurfaceFlinger composes the game with the GPU,
+    // every frame). The picture is NOT turned: it comes out sideways and squashed while the switch is on.
+    g_prerotate_applied = NVN_FLAG("prerotate_test");
+    if (g_prerotate_applied && (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR))) {
+        transform = caps.currentTransform;
+        w.extent = {caps.currentExtent.height, caps.currentExtent.width};
+    }
     NVN_LOG("swapchain %ux%u (transformación actual 0x%x, usada 0x%x)\n", w.extent.width, w.extent.height,
             caps.currentTransform, transform);
     VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -192,6 +205,20 @@ bool create_swapchain(nvn::Window& w) {
 }
 
 
+// DEBUG (perf_stats): where the presenting thread waits, per 10 s pace window
+struct ShowWaits {
+    std::atomic<uint64_t> slot{0}, acquire{0}, released{0}, queue{0}, pacing{0}, blit{0};
+};
+ShowWaits g_show_waits;
+struct WaitTimer {
+    std::atomic<uint64_t>& into;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~WaitTimer() {
+        into.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+    }
+};
+
 }  // namespace
 
 nvn::Objects<nvn::Window> nvn::g_windows;
@@ -214,7 +241,11 @@ VkResult nvn::Window::queue_image(uint32_t index, const VkPresentTimeGOOGLE* whe
     VkSwapchainPresentFenceInfoEXT fences{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
     if (image.released) {
         if (image.pending) {
-            VkResult r = vkWaitForFences(c->device, 1, &image.released, VK_TRUE, UINT64_MAX);
+            VkResult r;
+            {
+                WaitTimer timer{g_show_waits.released};
+                r = vkWaitForFences(c->device, 1, &image.released, VK_TRUE, UINT64_MAX);
+            }
             if (r != VK_SUCCESS) return r;
             if ((r = vkResetFences(c->device, 1, &image.released)) != VK_SUCCESS) return r;
             image.pending = false;
@@ -510,7 +541,7 @@ void log_pace(const nvn::Window& w) {
         slowest = std::move(d.slow_summary);
         d.slow_summary.clear();
     }
-    if (slow || now - last_line >= std::chrono::seconds(60)) {
+    if (slow || now - last_line >= std::chrono::seconds(60) || NVN_FLAG("perf_stats")) {  // (perf_stats: every 10 s)
         last_line = now;
         NVN_LOG("ritmo: %.1f fps, %llu frames de más de 40 ms (el peor %.0f ms), intervalo %d, resolución x%.3f (%llu cambios); "
                 "GPU del juego %.1f ms (peor "
@@ -524,6 +555,14 @@ void log_pace(const nvn::Window& w) {
                 static_cast<unsigned long long>(async), pipeline_wait / 1e6, static_cast<unsigned long long>(skipped),
                 static_cast<unsigned long long>(known), known_ns / 1e6, static_cast<unsigned long long>(translated), translated_ns / 1e6, static_cast<unsigned long long>(prefetched),
                 prefetch_ns / 1e6);
+        if (NVN_FLAG("perf_stats")) {
+            auto ms = [&](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed) / 1e6 / std::max<uint64_t>(frames, 1); };
+            const double slot = ms(g_show_waits.slot), acquire = ms(g_show_waits.acquire), released = ms(g_show_waits.released);
+            const double queue = ms(g_show_waits.queue), pacing = ms(g_show_waits.pacing), blit = ms(g_show_waits.blit);
+            NVN_LOG("ritmo, esperas al presentar (ms/frame): pacing sleep %.2f, present slot fence %.2f, acquire %.2f, "
+                    "blit record+submit %.2f, released fence + vkQueuePresent %.2f (of it the fence %.2f)\n",
+                    pacing, slot, acquire, blit, queue, released);
+        }
         if (slowest_ns) NVN_LOG("ritmo: el envío más lento, %.0f ms: %s\n", slowest_ns / 1e6, slowest.c_str());
         fflush(stdout);
     }
@@ -622,6 +661,14 @@ float game_max_fps(int cap) {
 void follow_native_window(nvn::Window& w) {
     NnsdkWindow* state = nnsdk::host().window_state;
     const uint32_t serial = state ? state->serial.load(std::memory_order_acquire) : 0;
+    if (w.swapchain && NVN_FLAG("prerotate_test") != g_prerotate_applied) w.rebuild = true;  // EXPERIMENT
+    {  // EXPERIMENT (<data>/swapchain_again, live): each change of the switch builds the swapchain again, nothing else
+        static bool again = false;
+        if (w.swapchain && NVN_FLAG("swapchain_again") != again) {
+            again = !again;
+            w.rebuild = true;
+        }
+    }
     if (!w.rebuild && (!state || serial == state->done.load(std::memory_order_relaxed))) return;
     void* now = state ? state->window.load(std::memory_order_acquire) : w.native_window;
     nvn::VkContext* c = nvn::vk();
@@ -671,7 +718,11 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
     g_presenter.next = (g_presenter.next + 1) % kPresentSlots;
 
     if (!slot.usable) return;
-    VkResult r = vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);
+    VkResult r;
+    {
+        WaitTimer timer{g_show_waits.slot};
+        r = vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);
+    }
     if (r != VK_SUCCESS) {
         NVN_LOG("present slot fence: %s\n", vk_result_name(r));
         return;
@@ -683,7 +734,10 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
         if (queued.probe.pending && (&queued == &slot || vkGetFenceStatus(c->device, queued.done) == VK_SUCCESS))
             queued.probe.collect();
     uint32_t image = 0;
-    r = vkAcquireNextImageKHR(c->device, w.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image);
+    {
+        WaitTimer timer{g_show_waits.acquire};
+        r = vkAcquireNextImageKHR(c->device, w.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image);
+    }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) w.rebuild = true;
         NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
@@ -706,6 +760,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
 
     // El blit lee la imagen de la textura: desde grabarlo hasta enviarlo, con el lock del ejecutor. Así, si el
     // juego la retira, se libera tras un envío del ejecutor posterior a este (va detrás en la cola).
+    std::optional<WaitTimer> blit_timer{std::in_place, g_show_waits.blit};
     std::unique_lock executor_lock(executor_mutex());
     Texture* t = source.get();
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -745,6 +800,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
     }
     if (r != VK_SUCCESS) return abandon(r);
     executor_lock.unlock();
+    blit_timer.reset();
 
     // Con un generado delante, el real no antes de un refresco después: con los dos listos en el mismo refresco,
     // el compositor de Android se queda con el más nuevo y tira el otro (en pantalla seguían saliendo 30).
@@ -756,6 +812,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
             static_cast<uint64_t>(generated_ns + lsfg::spacing_ns() + g_lsfg_pacer.margin_ns(c->device, w.swapchain));
     }
     {
+        WaitTimer timer{g_show_waits.queue};
         std::lock_guard queue_lock(vk_queue_mutex());
         r = w.queue_image(image, generated_ns ? &when : nullptr);
     }
@@ -853,7 +910,11 @@ void nvn::present(Window& w, int index) {
         // 16,7 ms le cuenta al juego como uno entero y lo aceleraría un poco.
         const auto early = std::chrono::milliseconds(period_ns > 20'000'000 ? 2 : 0);
         auto now = clock::now();
-        if (now < next - early) std::this_thread::sleep_until(next - early);
+        if (now < next - early) {
+            WaitTimer timer{g_show_waits.pacing};
+            std::this_thread::sleep_until(next - early);
+            perf_hint_slept(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - now).count());
+        }
         next = std::max(next + period, clock::now() + period / 2);
     }
     capture_loading_present(w.swapchain ? t : nullptr, w.crop);

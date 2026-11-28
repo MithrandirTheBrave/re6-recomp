@@ -8,6 +8,7 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -526,9 +527,16 @@ Result allocate_tls_slot(TlsSlot* slot, TlsDestructor destructor, bool sdk) {
 // cpuset (segundo plano y vuelta): refresh_critical_threads la vuelve a poner. Interruptor no_affinity:
 // máscara completa para los hilos críticos; lo mira refresh_critical_threads como mucho una vez por segundo,
 // desde el hilo que presenta, y lo aplica a todos (sched_setaffinity admite el tid de otro hilo del proceso).
+// Two fastest cores and no small ones (the 2 prime + 6 performance cores of a Snapdragon 8 Elite; 2026-11-28, RE6 on a
+// Legion Y700 in its balanced mode, which caps the six at 2.0 GHz and the two at 2.4): NvnSubmit alone goes on the two
+// (executor_only), beside NvnRecord, which is there by its own choice (vk_defer.cpp). Walking in a busy place the game's
+// own threads crowded NvnSubmit on the six: 12.5 ms of executor a frame and 72 fps, against 7.9 ms and 86 fps on the
+// two. The other critical threads stay where Android puts them: three threads on two cores was worse (see m.usable).
 struct CpuMasks {
     cpu_set_t big, all;
     bool usable = false;  // hay núcleos de al menos dos frecuencias máximas
+    bool executor_only = false;  // big is the two fastest of a chip with no small cores: for NvnSubmit alone
+    bool on() const { return usable || executor_only; }
 };
 
 uint64_t mask_bits(const cpu_set_t& set) {  // los 64 primeros, para el log
@@ -561,9 +569,24 @@ const CpuMasks& cpu_masks() {
         // Con menos de 3 rápidos (los 2+6 de muchos MediaTek: Helio G99, Dimensity 700…) los tres hilos críticos y lo que
         // heredan se pisaban en dos núcleos: mejor que el planificador los reparta.
         m.usable = CPU_COUNT(&m.big) >= 3;
+        if (CPU_COUNT(&m.big) == 2) {  // no small cores: every core at least half the fastest one's capacity
+            long least = LONG_MAX, most = 0;
+            for (int cpu = 0; cpu < n; cpu++) {
+                char path[80];
+                long capacity = 0;
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+                if (FILE* f = fopen(path, "r")) {
+                    if (fscanf(f, "%ld", &capacity) != 1) capacity = 0;
+                    fclose(f);
+                }
+                least = std::min(least, capacity), most = std::max(most, capacity);
+            }
+            m.executor_only = least > 0 && least * 2 >= most;
+        }
         printf("[nnsdk] afinidad: núcleos grandes %#llx de %#llx%s\n", static_cast<unsigned long long>(mask_bits(m.big)),
                static_cast<unsigned long long>(mask_bits(m.all)),
-               m.usable ? "" : CPU_COUNT(&m.big) ? " (menos de 3 rápidos: no se usa)" : " (todos iguales o sin datos: no se usa)");
+               m.usable ? "" : m.executor_only ? " (two fastest, no small cores: NvnSubmit alone)"
+                          : CPU_COUNT(&m.big) ? " (menos de 3 rápidos: no se usa)" : " (todos iguales o sin datos: no se usa)");
         return m;
     }();
     return masks;
@@ -575,6 +598,13 @@ struct CriticalThread {
     pid_t tid;
     char name[16];
 };
+// The cores for a critical thread: the big ones, or all of them with no_affinity (off) and, on a chip with two fastest
+// cores and no small ones, for every thread but NvnSubmit
+const cpu_set_t& mask_for(const CriticalThread& t, const CpuMasks& m, bool off) {
+    if (off) return m.all;
+    if (m.usable) return m.big;
+    return m.executor_only && strcmp(t.name, "NvnSubmit") == 0 ? m.big : m.all;
+}
 std::mutex g_critical_m;
 std::vector<CriticalThread> g_critical;
 std::atomic<bool> g_any_critical{false};
@@ -608,11 +638,13 @@ void pin_current_thread() {
     pthread_getname_np(pthread_self(), t.name, sizeof t.name);
     const bool off = affinity_off();
     std::lock_guard lock(g_critical_m);
-    if (m.usable) apply_mask(t, off ? m.all : m.big, false);
+    if (m.on()) apply_mask(t, mask_for(t, m, off), false);
     g_critical.push_back(t);
-    g_any_critical = m.usable;
+    g_any_critical = m.on();
+    const cpu_set_t& got = mask_for(t, m, off);
     printf("[nnsdk] hilo crítico '%s' (tid %d): %s\n", t.name, t.tid,
-           !m.usable ? "sin máscara" : off ? "sin afinidad (no_affinity)" : "núcleos grandes");
+           !m.on() ? "sin máscara" : off ? "sin afinidad (no_affinity)" : CPU_EQUAL(&got, &m.big) ? "núcleos grandes"
+                                                                                                    : "all cores");
 }
 
 void unpin_current_thread() {  // el hilo termina: su tid se puede reutilizar
@@ -627,7 +659,7 @@ void unpin_current_thread() {  // el hilo termina: su tid se puede reutilizar
 void release_inherited_affinity() {
     if (!g_any_critical) return;  // nadie tiene máscara: nada que heredar
     const CpuMasks& m = cpu_masks();
-    if (!m.usable) return;
+    if (!m.on()) return;
     cpu_set_t now;
     CPU_ZERO(&now);
     if (sched_getaffinity(0, sizeof now, &now) == 0 && !CPU_EQUAL(&now, &m.all)) sched_setaffinity(0, sizeof m.all, &m.all);
@@ -645,8 +677,17 @@ void release_inherited_masks(const CpuMasks& m) {
             continue;
         cpu_set_t now;
         CPU_ZERO(&now);
-        if (sched_getaffinity(tid, sizeof now, &now) == 0 && CPU_EQUAL(&now, &m.big))
-            sched_setaffinity(tid, sizeof m.all, &m.all);
+        if (sched_getaffinity(tid, sizeof now, &now) != 0 || !CPU_EQUAL(&now, &m.big)) continue;
+        if (m.executor_only) {  // (NvnRecord is on the two by its own choice, not by inheritance: it stays)
+            char path[64], comm[32] = {};
+            snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+            if (FILE* f = fopen(path, "r")) {
+                if (!fgets(comm, sizeof comm, f)) comm[0] = 0;
+                fclose(f);
+            }
+            if (strncmp(comm, "NvnRecord", 9) == 0) continue;
+        }
+        sched_setaffinity(tid, sizeof m.all, &m.all);
     }
     closedir(dir);
 }
@@ -1374,19 +1415,67 @@ std::vector<pid_t> critical_threads() {
     return tids;
 }
 
+// DEBUG (2026-11-28, which cores for which thread on a 2 prime + 6 performance chip): <data>/affinity_debug, lines of
+// "<thread name> <hex mask>" ("NvnSubmit c0"); read when it changes (looked at once a second), each named thread of the
+// process gets that mask. A thread not named keeps what it has; deleting the file changes nothing back.
+void apply_affinity_debug() {
+    static time_t applied = 0;
+    static long applied_ns = 0;
+    const char* data = getenv("NIER_DATA");
+    const std::string path = std::string(data ? data : ".") + "/affinity_debug";
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return;
+    if (st.st_mtim.tv_sec == applied && st.st_mtim.tv_nsec == applied_ns) return;
+    applied = st.st_mtim.tv_sec, applied_ns = st.st_mtim.tv_nsec;
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) return;
+    std::vector<std::pair<std::string, unsigned long>> wanted;
+    char name[32];
+    unsigned long mask;
+    while (fscanf(f, "%31s %lx", name, &mask) == 2) wanted.emplace_back(name, mask);
+    fclose(f);
+    DIR* dir = opendir("/proc/self/task");
+    if (!dir) return;
+    while (const dirent* e = readdir(dir)) {
+        const pid_t tid = static_cast<pid_t>(atoi(e->d_name));
+        if (tid <= 0) continue;
+        char comm_path[64], comm[32] = {};
+        snprintf(comm_path, sizeof comm_path, "/proc/self/task/%d/comm", tid);
+        FILE* c = fopen(comm_path, "r");
+        if (!c) continue;
+        if (!fgets(comm, sizeof comm, c)) comm[0] = 0;
+        fclose(c);
+        comm[strcspn(comm, "\n")] = 0;
+        for (const auto& [want_name, want_mask] : wanted) {
+            // "main" is the game's main thread: the one that presents (it calls this)
+            const bool match = want_name == "main" ? tid == gettid() : want_name == comm;
+            if (!match) continue;
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            for (int cpu = 0; cpu < 64; cpu++)
+                if (want_mask >> cpu & 1) CPU_SET(cpu, &set);
+            const int r = sched_setaffinity(tid, sizeof set, &set);
+            printf("[nnsdk] affinity_debug: '%s' (tid %d) -> %#lx%s\n", comm, tid, want_mask, r ? " FAILED" : "");
+        }
+    }
+    closedir(dir);
+    fflush(stdout);
+}
+
 void refresh_critical_threads() {
     static std::atomic<int64_t> next{0};
     const int64_t now = now_ns();
     if (now < next.load(std::memory_order_relaxed)) return;
     next.store(now + 1'000'000'000, std::memory_order_relaxed);
+    apply_affinity_debug();
     const CpuMasks& m = cpu_masks();
-    if (!m.usable || !g_any_critical) return;
+    if (!m.on() || !g_any_critical) return;
     const bool off = affinity_off();
     static bool applied_off = false;  // con g_critical_m
     std::lock_guard lock(g_critical_m);
     const bool flag_changed = off != applied_off;  // entonces no es que se haya perdido
     applied_off = off;
-    std::erase_if(g_critical, [&](const CriticalThread& t) { return !apply_mask(t, off ? m.all : m.big, !flag_changed); });
+    std::erase_if(g_critical, [&](const CriticalThread& t) { return !apply_mask(t, mask_for(t, m, off), !flag_changed); });
     release_inherited_masks(m);
 }
 

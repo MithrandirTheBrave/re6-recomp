@@ -61,8 +61,7 @@ template <class T> T rd(uint64_t addr, T fallback = T{}) {
 bool in_main(uint64_t a) { return a >= g_main && a < g_main_end; }
 
 // The object's class: decode its getDTI() (vtable slot 5).
-uint64_t dti_of(uint64_t obj) {
-    const uint64_t vt = rd<uint64_t>(obj);
+uint64_t dti_of_vt(uint64_t vt) {
     if (!in_main(vt)) return 0;
     const uint64_t fn = rd<uint64_t>(vt + 0x28);
     if (fn < g_main || fn >= g_text_end) return 0;
@@ -74,6 +73,7 @@ uint64_t dti_of(uint64_t obj) {
     if (imm & (1 << 20)) imm -= 1 << 21;
     return ((fn & ~0xfffull) + (imm << 12)) + (code[1] >> 10 & 0xfff);
 }
+uint64_t dti_of(uint64_t obj) { return dti_of_vt(rd<uint64_t>(obj)); }
 
 std::string dti_name(uint64_t dti) {
     char b[64] = {};
@@ -357,12 +357,78 @@ bool hostile(uint64_t dti) {
     return ok;
 }
 
+std::atomic<uint64_t> g_player_class{0};
+uint64_t player_class() {
+    uint64_t d = g_player_class.load(std::memory_order_relaxed);
+    if (d) return d;
+    uint64_t root = g_main + kUnitDti;
+    for (int i = 0; i < 32 && rd<uint64_t>(root + 0x20); ++i) root = rd<uint64_t>(root + 0x20);
+    d = find_dti(root, "uPlayer");
+    g_player_class.store(d, std::memory_order_relaxed);
+    return d;
+}
+
+// What a unit is, by its vtable (one a class): asked of the class tree once and remembered. Every read here is a system
+// call (peek), and the walks below asked the tree about every unit on sUnit's lines each time: in a church full of
+// people, with ZL held, 2.6 ms of each frame on the game's thread (71 fps for 87, 2026-11-28). Now a walk is one read a
+// unit, and a few more for each enemy to aim at.
+struct Kind {
+    bool enemy, hostile, player;
+};
+Kind kind_of(uint64_t vt) {
+    static std::unordered_map<uint64_t, Kind> known;
+    static std::mutex m;
+    if (!in_main(vt)) return {};
+    {
+        std::lock_guard lock(m);
+        if (auto it = known.find(vt); it != known.end()) return it->second;
+    }
+    const uint64_t enemy = enemy_class(), player = player_class();
+    const uint64_t dti = dti_of_vt(vt);
+    Kind k{};
+    k.enemy = dti && enemy && is_a(dti, enemy);
+    k.hostile = k.enemy && hostile(dti);
+    k.player = dti && player && is_a(dti, player);
+    if (enemy && player) {  // (else not remembered: the class tree isn't all there yet)
+        std::lock_guard lock(m);
+        known[vt] = k;
+    }
+    return k;
+}
+
+// Every unit on sUnit's lines: f(the unit, its vtable), false to stop. One read a unit: its vtable (+0) and the next
+// one (+0x20) together.
+template <class F> void each_unit(F&& f) {
+    const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance);
+    if (!unitmgr) return;
+    const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
+    for (uint32_t l = 0; l < lines && l < 64; ++l) {
+        uint64_t e = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l);
+        for (uint32_t n = 0; e && n < 4096; ++n) {
+            uint64_t words[5];
+            if (!peek(e, words, sizeof words)) break;
+            if (!f(e, words[0])) return;
+            e = words[4];
+        }
+    }
+}
+
 // The enemy's head: joint 4 of its skeleton (the top of the neck chain for every enemy seen: about 156 cm on a standing
 // zombie, 37 cm on one crawling). The skeleton: +0x568 the joints (0xc0 bytes each, the world position at +0x50),
 // +0x560 how many (u32). Without one, kAimHeight above its feet (+0x60).
+struct Skeleton {
+    uint32_t count, pad;
+    uint64_t joints;
+};
+Skeleton skeleton_of(uint64_t e) {  // (+0x560 and +0x568, in one read)
+    Skeleton k{};
+    if (!peek(e + 0x560, &k, sizeof k)) k = {};
+    return k;
+}
 bool head_of(uint64_t e, Vec& p) {
-    const uint64_t joints = rd<uint64_t>(e + 0x568);
-    const uint32_t count = rd<uint32_t>(e + 0x560);
+    const Skeleton sk = skeleton_of(e);
+    const uint64_t joints = sk.joints;
+    const uint32_t count = sk.count;
     float w[4];
     if (joints && count > 5 && count < 512 && peek(joints + 4 * 0xc0 + 0x50, w, sizeof w) && w[3] == 1.0f) {
         p = {w[0], w[1], w[2]};
@@ -382,13 +448,20 @@ bool alive(uint64_t e) {
 }
 
 // Is e still one of the enemies on sUnit's lines (it may have gone: dead, or the area unloaded)?
+// What the game's thread (re6_aim_sticks) and the aim's own thread (aim_worker) tell each other. The walks of every unit
+// are the worker's: the game's thread only reads what it left (and the target's own few fields).
+std::atomic<int> g_aim_level{0};         // the strength while ZL is held, else 0
+std::atomic<int64_t> g_aim_seen{0};      // when re6_aim_sticks last ran with ZL held
+std::atomic<uint64_t> g_aim_cam{0};      // the camera then
+std::atomic<uint64_t> g_aim_target{0};   // the enemy being followed, or 0
+std::atomic<uint64_t> g_aim_gone{0};     // a followed enemy the worker no longer finds on the lines
+std::atomic<float> g_aim_slow{1.0f};     // slow_factor, as the worker last found it
+
+// Asked every 4 ms while a target is followed: that it is still an enemy and alive (two reads), and that the worker
+// still finds it on sUnit's lines.
 bool still_there(uint64_t e) {
-    const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance), enemy = enemy_class();
-    const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
-    for (uint32_t l = 0; unitmgr && l < lines && l < 64; ++l)
-        for (uint64_t u = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; u && n < 4096; ++n, u = rd<uint64_t>(u + 0x20))
-            if (u == e) return is_a(dti_of(u), enemy) && alive(u);
-    return false;
+    if (g_aim_gone.load(std::memory_order_relaxed) == e) return false;
+    return kind_of(rd<uint64_t>(e)).enemy && alive(e);
 }
 
 // The enemy whose head is nearest the crosshair inside the cone, or 0.
@@ -397,24 +470,21 @@ uint64_t pick_target(uint64_t cam, float cone_deg) {
     if (!peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) return 0;
     const Vec f = unit(look - pos);
     if (dot(f, f) < 0.5f) return 0;
-    const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance), enemy = enemy_class();
-    if (!unitmgr || !enemy) return 0;
+    if (!enemy_class()) return 0;
     const float cone = std::cos(cone_deg * kPiF / 180.0f);
     uint64_t best = 0;
     float best_cos = cone;
-    const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
-    for (uint32_t l = 0; l < lines && l < 64; ++l)
-        for (uint64_t e = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; e && n < 4096; ++n, e = rd<uint64_t>(e + 0x20)) {
-            const uint64_t cls = dti_of(e);
-            if (!is_a(cls, enemy) || !hostile(cls) || !alive(e)) continue;
-            Vec p;
-            if (!head_of(e, p)) continue;
-            const Vec d = p - pos;
-            const float dist = std::sqrt(dot(d, d));
-            if (dist < 50.0f || dist > kMaxDistance) continue;
-            const float c = dot(d, f) / dist;
-            if (c > best_cos) best_cos = c, best = e;
-        }
+    each_unit([&](uint64_t e, uint64_t vt) {
+        if (!kind_of(vt).hostile || !alive(e)) return true;
+        Vec p;
+        if (!head_of(e, p)) return true;
+        const Vec d = p - pos;
+        const float dist = std::sqrt(dot(d, d));
+        if (dist < 50.0f || dist > kMaxDistance) return true;
+        const float c = dot(d, f) / dist;
+        if (c > best_cos) best_cos = c, best = e;
+        return true;
+    });
     return best;
 }
 
@@ -495,35 +565,77 @@ float slow_factor(uint64_t cam, const Level& lv) {
     Vec pos, look;
     if (!peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) return 1.0f;
     const Vec f = unit(look - pos);
-    const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance), enemy = enemy_class();
-    if (!unitmgr || !enemy) return 1.0f;
+    if (!enemy_class()) return 1.0f;
     float slow = 1.0f;
+    bool on_head = false;
     const float near_cos = std::cos(20.0f * kPiF / 180.0f);
-    const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
-    for (uint32_t l = 0; l < lines && l < 64; ++l)
-        for (uint64_t e = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; e && n < 4096; ++n, e = rd<uint64_t>(e + 0x20)) {
-            const uint64_t cls = dti_of(e);
-            if (!is_a(cls, enemy) || !hostile(cls) || !alive(e)) continue;
-            Vec head;
-            if (!head_of(e, head)) continue;
-            Vec d = head - pos;
-            float dist = std::sqrt(dot(d, d));
-            if (dist < 50.0f || dist > kMaxDistance || dot(d, f) / dist < near_cos) continue;
-            if (std::acos(std::fmin(1.0f, dot(d, f) / dist)) < std::atan(18.0f / dist)) return lv.head_slow;
-            const uint64_t joints = rd<uint64_t>(e + 0x568);
-            const uint32_t count = rd<uint32_t>(e + 0x560);
-            for (uint32_t k = 0; joints && count < 512 && k < count; ++k) {
-                float w[4];
-                if (!peek(joints + k * 0xc0 + 0x50, w, sizeof w) || w[3] != 1.0f) break;
-                d = Vec{w[0], w[1], w[2]} - pos;
-                dist = std::sqrt(dot(d, d));
-                if (dist > 1.0f && std::acos(std::fmin(1.0f, dot(d, f) / dist)) < std::atan(30.0f / dist)) {
-                    slow = std::fmin(slow, lv.body_slow);
-                    break;
-                }
+    static std::vector<uint8_t> bones;  // (one thread only: aim_worker)
+    each_unit([&](uint64_t e, uint64_t vt) {
+        if (!kind_of(vt).hostile || !alive(e)) return true;
+        Vec head;
+        if (!head_of(e, head)) return true;
+        Vec d = head - pos;
+        float dist = std::sqrt(dot(d, d));
+        if (dist < 50.0f || dist > kMaxDistance || dot(d, f) / dist < near_cos) return true;
+        if (std::acos(std::fmin(1.0f, dot(d, f) / dist)) < std::atan(18.0f / dist)) {
+            on_head = true;
+            return false;
+        }
+        // Its joints (0xc0 bytes each, the position at +0x50), all in one read; one at a time if that can't be done
+        const Skeleton sk = skeleton_of(e);
+        const uint64_t joints = sk.joints;
+        const uint32_t count = sk.count;
+        if (!joints || count >= 512) return true;
+        bones.resize(size_t{count} * 0xc0);
+        const bool whole = count && peek(joints, bones.data(), bones.size());
+        for (uint32_t k = 0; k < count; ++k) {
+            float w[4];
+            if (whole) memcpy(w, bones.data() + size_t{k} * 0xc0 + 0x50, sizeof w);
+            else if (!peek(joints + k * 0xc0 + 0x50, w, sizeof w)) break;
+            if (w[3] != 1.0f) break;
+            d = Vec{w[0], w[1], w[2]} - pos;
+            dist = std::sqrt(dot(d, d));
+            if (dist > 1.0f && std::acos(std::fmin(1.0f, dot(d, f) / dist)) < std::atan(30.0f / dist)) {
+                slow = std::fmin(slow, lv.body_slow);
+                break;
             }
         }
-    return slow;
+        return true;
+    });
+    return on_head ? lv.head_slow : slow;
+}
+
+// The aim's own thread: while ZL is held (re6_aim_sticks says so), every 8 ms, how much to slow the player's stick and
+// whether the followed enemy is still on the lines (gone after two walks without it: the lines may change under a
+// walk). These walks were on the game's thread, in its frame; asleep 15 ms at a time while nobody aims.
+void aim_worker() {
+    pthread_setname_np(pthread_self(), "Re6Aim");
+    uint64_t followed = 0;
+    int misses = 0;
+    for (;;) {
+        const int lv = g_aim_level.load(std::memory_order_relaxed);
+        if (lv < 1 || lv > 3 || now_ns() - g_aim_seen.load(std::memory_order_relaxed) > 200'000'000) {
+            g_aim_slow.store(1.0f, std::memory_order_relaxed);
+            followed = 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            continue;
+        }
+        if (const uint64_t cam = g_aim_cam.load(std::memory_order_relaxed))
+            g_aim_slow.store(slow_factor(cam, kLevels[lv]), std::memory_order_relaxed);
+        if (const uint64_t e = g_aim_target.load(std::memory_order_relaxed)) {
+            if (e != followed) followed = e, misses = 0;
+            bool found = false;
+            each_unit([&](uint64_t u, uint64_t) {
+                found = u == e;
+                return !found;
+            });
+            misses = found ? 0 : misses + 1;
+            if (misses >= 2) g_aim_gone.store(e, std::memory_order_relaxed);
+        } else {
+            followed = 0;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
 }
 
 }  // namespace
@@ -542,23 +654,35 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     if (!g_main) return;
     static bool was_aiming = false, have_prev = false;
     static uint64_t target = 0;
-    static int64_t snap_until = 0, next = 0, next_slow = 0, next_log = 0;
-    static float prev_yaw = 0, prev_pitch = 0, slow = 1.0f, off_yaw = 0, off_pitch = 0, vel_yaw = 0, vel_pitch = 0;
+    static int64_t snap_until = 0, next = 0, next_log = 0;
+    static float prev_yaw = 0, prev_pitch = 0, off_yaw = 0, off_pitch = 0, vel_yaw = 0, vel_pitch = 0;
     static int64_t prev_t = 0;
     const bool aiming = (buttons & (1ull << 8)) != 0;  // ZL
     const bool pressed = aiming && !was_aiming;
     was_aiming = aiming;
     const int lv = aiming ? level() : 0;
+    // (the followed enemy, for the worker too)
+    auto follow = [&](uint64_t e) {
+        target = e;
+        g_aim_target.store(e, std::memory_order_relaxed);
+    };
     if (!lv) {
-        target = 0;
+        if (target) follow(0);
+        g_aim_level.store(0, std::memory_order_relaxed);
         return;
     }
     const Level& L = kLevels[lv];
     const int64_t t = now_ns();
     const uint64_t cam = screen_camera();
     if (!cam) return;
+    g_aim_cam.store(cam, std::memory_order_relaxed);
+    g_aim_seen.store(t, std::memory_order_relaxed);
+    g_aim_level.store(lv, std::memory_order_relaxed);
+    static std::once_flag worker;
+    std::call_once(worker, [] { std::thread(aim_worker).detach(); });
     if (pressed) {
-        target = pick_target(cam, L.cone_deg);
+        g_aim_gone.store(0, std::memory_order_relaxed);
+        follow(pick_target(cam, L.cone_deg));
         snap_until = t + kSnapNs;
         have_prev = false;
         off_yaw = off_pitch = vel_yaw = vel_pitch = 0;
@@ -569,7 +693,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
             next_log = t + 1'000'000'000;
         }
     }
-    if (t >= next_slow) next_slow = t + 8'000'000, slow = slow_factor(cam, L);
+    const float slow = g_aim_slow.load(std::memory_order_relaxed);  // (the worker's, at most 8 ms old)
     const bool player_turns = int64_t{rx} * rx + int64_t{ry} * ry > int64_t{kPlayerStick} * kPlayerStick;
     // (slowed on an enemy, but not while the player is turning away from the one being followed: letting go is easy)
     if (slow < 1.0f && !(target && player_turns)) rx = static_cast<int32_t>(rx * slow), ry = static_cast<int32_t>(ry * slow);
@@ -580,7 +704,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     if (!still_there(target) || !peek(cam + 0x60, &pos, sizeof pos) || !head_of(target, head) ||
         !angles_to(pos, head, yaw, pitch)) {
         printf("[aim] follow ends: the target is gone or dead\n");
-        target = 0;
+        follow(0);
         return;
     }
     // How fast the head moves across the view (radians a second, smoothed), for the lead below
@@ -599,7 +723,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
         if (view_angles(cam, vy, vp)) off_yaw = wrap(vy - yaw), off_pitch = vp - pitch;
         if (std::sqrt(off_yaw * off_yaw + off_pitch * off_pitch) > L.break_deg * kPiF / 180.0f) {
             printf("[aim] follow ends: the crosshair left the target\n");
-            target = 0;
+            follow(0);
             return;
         }
     } else {
@@ -611,7 +735,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
             off_pitch -= (1.0f - L.follow) * (pitch - prev_pitch);
             if (std::sqrt(off_yaw * off_yaw + off_pitch * off_pitch) > L.break_deg * kPiF / 180.0f) {
                 printf("[aim] follow ends: the target got away\n");
-                target = 0;
+                follow(0);
                 return;
             }
         }
@@ -625,18 +749,11 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
 void re6_players(std::vector<uint64_t>& out) {
     out.clear();
     if (!g_main) return;
-    static uint64_t player = 0;
-    if (!player) {
-        uint64_t root = g_main + kUnitDti;
-        for (int i = 0; i < 32 && rd<uint64_t>(root + 0x20); ++i) root = rd<uint64_t>(root + 0x20);
-        player = find_dti(root, "uPlayer");
-        if (!player) return;
-    }
-    const uint64_t unitmgr = rd<uint64_t>(g_main + kUnitInstance);
-    const uint32_t lines = rd<uint32_t>(unitmgr + 0xe50);
-    for (uint32_t l = 0; unitmgr && l < lines && l < 64; ++l)
-        for (uint64_t u = rd<uint64_t>(unitmgr + 0x268 + 0x30ull * l), n = 0; u && n < 4096; ++n, u = rd<uint64_t>(u + 0x20))
-            if (is_a(dti_of(u), player)) out.push_back(u);
+    if (!player_class()) return;
+    each_unit([&](uint64_t u, uint64_t vt) {
+        if (kind_of(vt).player) out.push_back(u);
+        return true;
+    });
 }
 
 void start_re6_aim(const NnsdkHost& host) {

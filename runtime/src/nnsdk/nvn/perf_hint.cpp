@@ -59,6 +59,7 @@ const Adpf& adpf() {
 }
 
 std::atomic<APerformanceHintSession*> g_session{nullptr};
+std::atomic<int64_t> g_pacing_sleep_ns{0};  // what the pacing slept since the last report (window.cpp)
 std::atomic<bool> g_busy{false};  // hay un hilo creando la sesión o cambiando sus hilos
 std::vector<pid_t> g_in_session;  // los de la sesión (solo el hilo que presenta)
 int64_t g_target = 0;
@@ -132,8 +133,22 @@ void perf_hint_frame(int64_t period_ns) {
         if (!fresh) work = std::max(work, now - it->second);
         it->second = now;
     }
+    // EXPERIMENT (<data>/adpf_frame_time, live; off by default): if longer, what the frame took on the clock without the
+    // pacing's sleep, so that a frame that came late is reported late (with the CPU time alone a late frame can look
+    // early: 14 ms frames for an 11.1 ms target with the busiest thread at 9 ms of CPU). Measured on a Legion Y700 in
+    // its balanced mode (RE6, 2026-11-28): no difference in frame rate either way, so the reports stay as they were.
+    static int64_t last_frame = 0;
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now_ns = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+    const int64_t wall = last_frame ? now_ns - last_frame : 0;
+    last_frame = now_ns;
+    const int64_t slept = g_pacing_sleep_ns.exchange(0, std::memory_order_relaxed);
+    if (NVN_FLAG("adpf_frame_time") && wall > 0 && wall <= 4 * target) work = std::max(work, wall - slept);
     if (work > 0) a.report(s, work);
 }
+
+void perf_hint_slept(int64_t ns) { g_pacing_sleep_ns.fetch_add(ns, std::memory_order_relaxed); }
 
 // ---- thermal headroom ----------------------------------------------------------------------------------------------
 // Android's own forecast of throttling (AThermal_getThermalHeadroom, Android 12): for the overlay's HEAT line. Android asks for no more than one reading every 10 s, so a thread of its own keeps

@@ -1451,6 +1451,20 @@ private:
     static constexpr int64_t kFsrOffNs = 28'500'000, kFsrOnNs = 25'000'000;
     // Con <datos>/60fps el frame tiene 16,7 ms: el FSR (~2 ms en fp16) solo si el del juego deja ese sitio.
     static constexpr int64_t kFsrOffNs60 = 13'000'000, kFsrOnNs60 = 11'000'000;
+    // Above 60 (a frame of less than 16 ms: the menu's 90, 120 and 144) the same room as at 60, off the frame: 3.67 ms
+    // short of it turns FSR off, 5.67 ms short brings it back (90 fps: 7.4 and 5.4 ms). With the 60 fps numbers FSR
+    // never went off at 90 (a frame has 11.1 ms, the guard waited for 13): RE6 on a Legion Y700 in its balanced mode,
+    // 71 fps with FSR and 84.5 with the blit in the same place (2026-11-28).
+    static constexpr int64_t kFsrOffRoomNs = 3'666'667, kFsrOnRoomNs = 5'666'667;
+    static void fsr_guard_limits(int64_t period, int64_t* off_ns, int64_t* on_ns) {
+        const bool fps60 = period < 20'000'000;
+        *off_ns = fps60 ? kFsrOffNs60 : kFsrOffNs, *on_ns = fps60 ? kFsrOnNs60 : kFsrOnNs;
+        // (por lo que dura el frame ahora: 30 y 60 con sus medidas; otro límite del menú, dejando sitio a los ~4,8 ms del FSR)
+        if (period > 17'000'000 && (period < 33'000'000 || period > 34'000'000))
+            *off_ns = period - 4'833'333, *on_ns = *off_ns - 3'500'000;
+        else if (period < 16'000'000)
+            *off_ns = std::max<int64_t>(period - kFsrOffRoomNs, 1'000'000), *on_ns = std::max<int64_t>(period - kFsrOnRoomNs, 500'000);
+    }
     bool fsr_guard_off_ = false;
     int fsr_guard_frames_ = 0;
     uint64_t prof_fsr_guard_frames_ = 0;  // perfil: frames presentados con el blit por la guarda
@@ -5031,7 +5045,9 @@ bool Executor::cpu_texture_changed(Texture& t) {
     // este (la huella de las ~600 que sube la CPU, cada frame, es casi todo el tramo "texturas"). Lo que la CPU reescriba
     // se ve como mucho un frame más tarde; WriteTexels y CopyBufferToTexture no pasan por aquí (apply_texel_writes) y las
     // vigiladas tampoco.
-    if (t.checked_frame + 1 == frame_ && t.content_hash && (NVN_FLAG("print_every_2") || NVN_FLAG("fast_textures"))) return false;
+    if (t.checked_frame + 1 == frame_ && t.content_hash &&
+        (NVN_FLAG("print_every_2") || (NVN_FLAG("fast_textures") && !NVN_FLAG("fast_keep_checks"))))
+        return false;
     // Unchanged for 4 s (240 frames): looked at every 4th frame only (RE6 hashes ~300 unwatched static textures a frame).
     // A CPU write to one shows up to 3 frames late. <datos>/no_lazy_textures: every frame, as before.
     if (lazy_textures_ && t.content_hash && frame_ - t.changed_frame > 240 && frame_ - t.checked_frame < 4) return false;
@@ -6785,6 +6801,13 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
     // Faster where textures stream in, and the glitches the per-draw resolution fixed (blood as big patches, magnified
     // particles) can come back.
     const bool fast = NVN_FLAG("fast_textures");
+    // DEBUG (2026-11-28, the over-bright church floor): the parts of "fast", one at a time. <data>/fast_keep_words: the
+    // handle words are in the key again; fast_keep_events: a texture event or a new mapping ends a memo again;
+    // fast_keep_redirect: a set with an attachment snapshot is not remembered again. (fast_keep_checks is in
+    // cpu_texture_changed.)
+    const bool fast_words = fast && !NVN_FLAG("fast_keep_words");
+    const bool fast_events = fast && !NVN_FLAG("fast_keep_events");
+    const bool fast_redirect = fast && !NVN_FLAG("fast_keep_redirect");
     if (memo_ok) {
         uint64_t h = 0x9E3779B97F4A7C15ull;
         auto mix = [&h](uint64_t v) { h = (h ^ v) * 0x100000001B3ull + (h >> 29); };
@@ -6813,7 +6836,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
                 mix(uint64_t{r.handle_and_mask} | uint64_t{r.handle_or} << 32);
                 // the handle words themselves (the game rewrites a buffer in place between draws)
                 const uint64_t first_end = uint64_t{r.cbuf_offset} + sizeof(uint32_t);
-                if (!fast && bindless_ && u.address && u.size >= first_end) {
+                if (!fast_words && bindless_ && u.address && u.size >= first_end) {
                     const uint64_t last = r.size_shift < 64 ? (u.size - first_end) >> r.size_shift : 0;
                     const uint32_t readable = static_cast<uint32_t>(std::min<uint64_t>(r.count, last + 1));
                     for (uint32_t k = 0; k < readable; k++) {
@@ -6827,7 +6850,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
         }
         memo_hash = h | 1;
         const BindlessMemo& m = bindless_memo_[(memo_hash >> 7) % bindless_memo_.size()];
-        if (m.hash == memo_hash && m.epoch == descriptor_epoch_ && (fast || (m.events == texture_events_ && m.mapping == memo_mapping)) &&
+        if (m.hash == memo_hash && m.epoch == descriptor_epoch_ && (fast_events || (m.events == texture_events_ && m.mapping == memo_mapping)) &&
             m.set) {
             prof_bindless_memo_++;
             return m.set;
@@ -6835,7 +6858,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
     }
     bool redirected = false;  // a sampled attachment's snapshot went in: not for the memo
     auto remember = [&](VkDescriptorSet set) {
-        if (!memo_ok || (redirected && !fast) || !set || !pending_clears_.empty()) return;
+        if (!memo_ok || (redirected && !fast_redirect) || !set || !pending_clears_.empty()) return;
         bindless_memo_[(memo_hash >> 7) % bindless_memo_.size()] = {memo_hash, descriptor_epoch_, texture_events_, memo_mapping, set};
     };
     uint64_t resolved = 0;
@@ -10901,12 +10924,8 @@ PicturePath Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkForm
     bool fsr_ok = true;
     if (!NVN_FLAG("fsr_always")) {
         const int64_t gpu = frame_gpu_ns_.load(std::memory_order_relaxed);
-        // (por lo que dura el frame ahora: 30 y 60 con sus medidas; otro límite del menú, dejando sitio a los ~4,8 ms del FSR)
-        const int64_t period = frame_period_ns();
-        const bool fps60 = period < 20'000'000;
-        int64_t off_ns = fps60 ? kFsrOffNs60 : kFsrOffNs, on_ns = fps60 ? kFsrOnNs60 : kFsrOnNs;
-        if (period > 17'000'000 && (period < 33'000'000 || period > 34'000'000))
-            off_ns = period - 4'833'333, on_ns = off_ns - 3'500'000;
+        int64_t off_ns, on_ns;
+        fsr_guard_limits(frame_period_ns(), &off_ns, &on_ns);
         if (!fsr_guard_off_) {
             fsr_guard_frames_ = gpu > off_ns ? fsr_guard_frames_ + 1 : 0;
             if (fsr_guard_frames_ >= 3) fsr_guard_off_ = true, fsr_guard_frames_ = 0;
@@ -11936,7 +11955,11 @@ void Executor::profile_frame() {
         NVN_LOG("perfil multi-draw: %.1f per frame with the draw count check\n", prof_count_checked_ / double(period));
     prof_count_checked_ = 0;
     NVN_LOG("perfil fsr: %llu de %d frames con el blit por la guarda (frame del juego > %.1f ms)\n",
-            static_cast<unsigned long long>(prof_fsr_guard_frames_), period, (frame_period_ns() < 20'000'000 ? kFsrOffNs60 : kFsrOffNs) / 1e6);
+            static_cast<unsigned long long>(prof_fsr_guard_frames_), period, [] {
+                int64_t off_ns, on_ns;
+                fsr_guard_limits(frame_period_ns(), &off_ns, &on_ns);
+                return off_ns / 1e6;
+            }());
     prof_fsr_guard_frames_ = 0;
     NVN_LOG("perfil overlays: %.2f MB nuevos de la arena y %.2f MB en huecos reutilizados por frame, %zu huecos libres, "
             "arena %llu MB; %llu compactaciones (%.1f ms esperando a la GPU y %.1f ms copiando cada una)\n",

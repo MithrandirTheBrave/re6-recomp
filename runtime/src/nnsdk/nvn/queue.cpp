@@ -96,7 +96,7 @@ void count_wait(int64_t ns, bool timed_out, uint64_t timeout_ns) {
     static int64_t window_start = 0, waited = 0;
     static int waits = 0, timeouts = 0;
     static uint64_t last_timeout = 0;
-    if (!NVN_FLAG("verbose_log")) return;
+    if (!NVN_FLAG("verbose_log") && !NVN_FLAG("perf_stats")) return;
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     std::lock_guard lock(m);
