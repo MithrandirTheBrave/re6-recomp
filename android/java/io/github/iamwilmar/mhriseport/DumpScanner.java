@@ -37,6 +37,7 @@ final class DumpScanner {
 
     static final class Result {
         String exefs, romfs;
+        int exefsVersion = -1, romfsVersion = -1;  // index in Game.VERSIONS
         final TreeMap<Integer, String> dlc = new TreeMap<>();  // índice del DLC -> su RomFS
         Problem exefsProblem, romfsProblem;  // por qué no vale lo que se encontró (null: no había nada)
         int unknownDlc;  // RomFS de DLC sin su id de título en el nombre de ninguna carpeta
@@ -56,7 +57,14 @@ final class DumpScanner {
     static Result scan(File root) {
         DumpScanner scanner = new DumpScanner();
         scanner.visit(root, 0, -1);
-        return scanner.result;
+        Result r = scanner.result;
+        if (r.ready() && r.exefsVersion != r.romfsVersion) {  // (1.0.2's ExeFS with the base RomFS, or the other way)
+            String e = Game.VERSIONS[r.exefsVersion], f = Game.VERSIONS[r.romfsVersion];
+            r.romfsProblem = new Problem("The ExeFS is version " + e + " but the RomFS is " + f + ". Extract both from the same version.",
+                    "ExeFS 是 " + e + " 版，RomFS 却是 " + f + " 版。请从同一版本提取两者。");
+            r.romfs = null;
+        }
+        return r;
     }
 
     // ¿Está esta marca (un archivo, o una ruta relativa "carpeta/archivo") en la carpeta? names: lo que hay dentro.
@@ -109,11 +117,12 @@ final class DumpScanner {
             if (result.exefsProblem == null)
                 result.exefsProblem = new Problem("The ExeFS in \"" + dir.getName() + "\" belongs to a different game.",
                         "“" + dir.getName() + "”中的 ExeFS 来自其他游戏。");
-        } else if (!build.toString().equals(Game.BUILD_ID)) {
-            result.exefsProblem = new Problem("Install update " + Game.VERSION + " and extract the ExeFS again.",
-                    "ExeFS 版本不匹配。请应用 " + Game.VERSION + " 更新后重新提取。");
+        } else if (Game.versionOf(build.toString()) < 0) {
+            result.exefsProblem = new Problem("This ExeFS is from a game version the port doesn't support (" + Game.VERSION + ").",
+                    "这个 ExeFS 的游戏版本不受支持（支持 " + Game.VERSION + "）。");
         } else {
             result.exefs = dir.getPath();
+            result.exefsVersion = Game.versionOf(build.toString());
             result.exefsProblem = null;
         }
     }
@@ -122,6 +131,12 @@ final class DumpScanner {
         if (result.romfs != null) return;
         if (Game.UPDATE_MARKER == null || has(dir, names, Game.UPDATE_MARKER)) {
             result.romfs = dir.getPath();
+            result.romfsVersion = 0;
+            for (int i = Game.ROMFS_VERSION_MARKERS.length - 1; i > 0; i--)
+                if (has(dir, names, Game.ROMFS_VERSION_MARKERS[i])) {
+                    result.romfsVersion = i;
+                    break;
+                }
             result.romfsProblem = null;
         } else {
             result.romfsProblem = new Problem("The RomFS is missing update " + Game.VERSION + ". Apply the update and extract it again.",

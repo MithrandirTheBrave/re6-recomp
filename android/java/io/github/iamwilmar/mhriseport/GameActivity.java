@@ -35,6 +35,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     static native void nativePad(float deadzone, float trigger, int rightAxes, long[] combos, long[] mapping);
     static native void nativeTextAnswer(int serial, String text);
     static native void nativeTurbo(boolean on);
+    // A motion sample (Motion.java): the gyroscope in rad/s and the acceleration in m/s², in the screen's axes
+    static native void nativeMotion(float gx, float gy, float gz, float ax, float ay, float az, long timeNs);
     // Load after the NativeActivity has configured the game paths and driver environment.
     private static final class RuntimeLifecycle {
         static { System.loadLibrary("nnsdk"); }
@@ -45,6 +47,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     private Controls controls;
     private TouchPad pad;
     private ModUi modUi;
+    private Motion motion;
     void showModUi() {
         if (modUi != null && modUiReady()) modUi.setMenu(true);
     }
@@ -197,6 +200,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     protected void onCreate(Bundle state) {
         noteLastExit();  // (before the game starts and opens its log)
         super.onCreate(state);
+        motion = new Motion(this);
         SettingsMenu.applyTheme(this);  // (the menu colours, for every panel this activity shows)
         // The game keeps the screen on (with a controller there is no touch to keep it awake).
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -378,6 +382,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         noticeHandler.post(pollNotice);
         RuntimeLifecycle.update(true, false);
         if (modUi != null) modUi.onResume();
+        if (motion != null) motion.start();
         applyTurbo(true);
         writeRefreshMax();
         holdLanLock(true);
@@ -455,6 +460,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     @Override
     protected void onPause() {
         if (modUi != null) modUi.onPause();
+        if (motion != null) motion.stop();
         applyTurbo(false);
         if (pad != null) pad.releaseAll();  // (un dedo que se queda en un botón al irse la app no lo deja pulsado)
         if (controls != null) controls.saveNow();  // (the app may not come back: swiped away from recents, killed for memory)

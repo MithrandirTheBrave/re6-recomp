@@ -35,13 +35,14 @@
 
 #include "nnsdk/host.h"
 #include "nnsdk/ini.h"
+#include "nnsdk/re6_version.h"
 #include "nnsdk/runtime.h"
 
 namespace nnsdk {
 namespace {
 
-constexpr uint8_t kBuildId[8] = {0x2a, 0x79, 0x7a, 0x89, 0x5c, 0x35, 0x38, 0x3b};
-constexpr uint64_t kUnitInstance = 0x2a5c670, kCameraInstance = 0x2a5af08;
+// (this version's: re6_version.h; the main+ addresses in these comments are 1.0.0's)
+uint64_t kUnitInstance = 0, kCameraInstance = 0, kUnitDti = 0;
 
 uint64_t g_main = 0, g_main_end = 0, g_text_end = 0;
 constexpr float kPiF = 3.14159265f;
@@ -259,7 +260,7 @@ void loop() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (access(flag.c_str(), F_OK) != 0) continue;
         if (!player_dti) {
-            uint64_t root = g_main + 0x2a5c638;  // sUnit's DTI; up to the root
+            uint64_t root = g_main + kUnitDti;  // sUnit's DTI; up to the root
             for (int i = 0; i < 32 && rd<uint64_t>(root + 0x20); ++i) root = rd<uint64_t>(root + 0x20);
             player_dti = find_dti(root, "uPlayer");
             if (!player_dti) continue;
@@ -308,7 +309,7 @@ std::atomic<uint64_t> g_enemy_class{0};
 uint64_t enemy_class() {
     uint64_t d = g_enemy_class.load(std::memory_order_relaxed);
     if (d) return d;
-    uint64_t root = g_main + 0x2a5c638;
+    uint64_t root = g_main + kUnitDti;
     for (int i = 0; i < 32 && rd<uint64_t>(root + 0x20); ++i) root = rd<uint64_t>(root + 0x20);
     d = find_dti(root, "uEnemy");
     g_enemy_class.store(d, std::memory_order_relaxed);
@@ -626,7 +627,7 @@ void re6_players(std::vector<uint64_t>& out) {
     if (!g_main) return;
     static uint64_t player = 0;
     if (!player) {
-        uint64_t root = g_main + 0x2a5c638;
+        uint64_t root = g_main + kUnitDti;
         for (int i = 0; i < 32 && rd<uint64_t>(root + 0x20); ++i) root = rd<uint64_t>(root + 0x20);
         player = find_dti(root, "uPlayer");
         if (!player) return;
@@ -639,7 +640,9 @@ void re6_players(std::vector<uint64_t>& out) {
 }
 
 void start_re6_aim(const NnsdkHost& host) {
-    if (!host.main_base || memcmp(host.main_build_id, kBuildId, sizeof kBuildId) != 0) return;
+    const Re6Version* ver = re6_version(host);
+    if (!ver) return;
+    kUnitInstance = ver->unit, kCameraInstance = ver->render, kUnitDti = ver->unit_dti;
     g_main = reinterpret_cast<uint64_t>(host.main_base);
     g_main_end = g_main + host.main_size;
     g_text_end = g_main + host.main_text_size;

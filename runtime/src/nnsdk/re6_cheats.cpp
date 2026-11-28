@@ -33,6 +33,7 @@
 
 #include "nnsdk/host.h"
 #include "nnsdk/ini.h"
+#include "nnsdk/re6_version.h"
 #include "nnsdk/runtime.h"
 
 namespace nnsdk {
@@ -41,22 +42,23 @@ void re6_players(std::vector<uint64_t>& out);              // re6_aim.cpp
 
 namespace {
 
-constexpr uint8_t kBuildId[8] = {0x2a, 0x79, 0x7a, 0x89, 0x5c, 0x35, 0x38, 0x3b};
-
 struct CodePatch {
     const char* name;  // its switch in mhr.ini
-    uint32_t offset, value;
-    uint32_t original = 0;  // read at start; 0: not checked yet / not this build
+    uint32_t Re6Version::*site;  // where, in this version's main (re6_version.h)
+    uint32_t expected, value;    // the game's instruction there, and ours
+    uint32_t offset = 0;         // set at start from the version
+    uint32_t original = 0;       // read when turned on
     bool on = false;
 };
 
-// (the instructions: fmov s0, wzr; nop)
+// (the instructions: fmov s0, #1.0 -> fmov s0, wzr; cbz -> nop; b.ge -> nop)
 CodePatch g_patches[] = {
-    {"re6_cheat_rapid", 0x01097134, 0x1e27f000},     // rapid fire
-    {"re6_cheat_nograb", 0x0101f004, 0xd503201f},    // enemies can't grab
-    // One hit kills: any damage at all, to any character (main+0x970cc8: "health still >= 1: alive" is skipped), so a
-    // falling body brushing an enemy kills it too and crowds die in a chain. Kept as it is (the user's choice, 2026-11-28).
-    {"re6_cheat_onehit", 0x00970cc8, 0xd503201f},
+    {"re6_cheat_rapid", &Re6Version::rapid_fire, 0x1e2e1000, 0x1e27f000},  // rapid fire
+    {"re6_cheat_nograb", &Re6Version::no_grab, 0xb40000c9, 0xd503201f},    // enemies can't grab
+    // One hit kills: any damage at all, to any character (1.0.0 main+0x970cc8: "health still >= 1: alive" is skipped),
+    // so a falling body brushing an enemy kills it too and crowds die in a chain. Kept as it is (the user's choice,
+    // 2026-11-28).
+    {"re6_cheat_onehit", &Re6Version::one_hit, 0x540002aa, 0xd503201f},
 };
 
 uint64_t g_main = 0;
@@ -70,7 +72,7 @@ template <class T> bool peek(uint64_t addr, T& out) {  // (a unit freed meanwhil
 void apply_patches() {
     for (CodePatch& p : g_patches) {
         const bool want = ini::on(p.name);
-        if (want == p.on) continue;
+        if (want == p.on || !p.offset) continue;
         const uint64_t at = g_main + p.offset;
         uint32_t now = *reinterpret_cast<const uint32_t*>(at);
         if (want) {
@@ -199,8 +201,17 @@ void loop() {
 }  // namespace
 
 void start_re6_cheats(const NnsdkHost& host) {
-    if (!host.main_base || memcmp(host.main_build_id, kBuildId, sizeof kBuildId) != 0) return;
+    const Re6Version* ver = re6_version(host);
+    if (!ver) return;
     g_main = reinterpret_cast<uint64_t>(host.main_base);
+    for (CodePatch& p : g_patches) {
+        p.offset = ver->*p.site;
+        const uint32_t now = *reinterpret_cast<const uint32_t*>(g_main + p.offset);
+        if (now != p.expected && now != p.value) {  // (not the instruction it should be: leave this one alone)
+            printf("[re6 cheats] %s: main+%#x is %08x, not %08x: unavailable\n", p.name, p.offset, now, p.expected);
+            p.offset = 0;
+        }
+    }
     static std::once_flag once;
     std::call_once(once, [] { std::thread(loop).detach(); });
 }

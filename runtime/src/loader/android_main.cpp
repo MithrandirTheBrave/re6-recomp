@@ -788,6 +788,17 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
     publish();
 }
 
+// A motion sample from the device's sensors (Motion.java), for the game's six-axis sensor (hid.cpp)
+extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeMotion(
+    JNIEnv*, jclass, jfloat gx, jfloat gy, jfloat gz, jfloat ax, jfloat ay, jfloat az, jlong time_ns) {
+    const uint64_t n = g_input.motion_count.load(std::memory_order_relaxed);
+    NnsdkInput::MotionSample& s = g_input.motion[n % NnsdkInput::kMotionSamples];
+    s.gyro[0] = gx, s.gyro[1] = gy, s.gyro[2] = gz;
+    s.accel[0] = ax, s.accel[1] = ay, s.accel[2] = az;
+    s.time_ns = time_ns;
+    g_input.motion_count.store(n + 1, std::memory_order_release);
+}
+
 // Un toque que no es de ningún control, para el panel del HUD: en píxeles de la vista, que mide view_w x view_h
 extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeTouchPoint(
     JNIEnv*, jclass, jint action, jfloat x, jfloat y, jlong time_ns, jint view_w, jint view_h) {

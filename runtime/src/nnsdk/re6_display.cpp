@@ -33,6 +33,7 @@
 #include <cstring>
 
 #include "nnsdk/host.h"
+#include "nnsdk/re6_version.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/nvn/flags.h"
 
@@ -46,8 +47,6 @@ namespace nnsdk {
 float g_re6_max_fps = 0.0f;
 
 namespace {
-
-constexpr uint8_t kBuildId[8] = {0x2a, 0x79, 0x7a, 0x89, 0x5c, 0x35, 0x38, 0x3b};
 
 uint32_t movz_w(int rd, uint32_t imm) { return 0x52800000u | (imm & 0xffff) << 5 | uint32_t(rd); }
 uint32_t movz_x(int rd, uint32_t imm) { return 0xd2800000u | (imm & 0xffff) << 5 | uint32_t(rd); }
@@ -140,9 +139,10 @@ uint32_t ldr_s_literal(int rt, uintptr_t from, uintptr_t literal) {
 }
 
 // Layer 2: the viewport loop's aspect (see the top). Returns false (and changes nothing) if it can't.
-bool patch_camera_aspect(const NnsdkHost& host, float aspect) {
+bool patch_camera_aspect(const NnsdkHost& host, const Re6Version& ver, float aspect) {
     auto* main = const_cast<uint8_t*>(host.main_base);
-    constexpr uint32_t kSite = 0x1600d80, kFdiv = 0x1e211800, kStore = 0xbd0052e0;  // fdiv s0, s0, s1; str s0, [x23, #0x50]
+    const uint32_t kSite = ver.camera_aspect;
+    constexpr uint32_t kFdiv = 0x1e211800, kStore = 0xbd0052e0;  // fdiv s0, s0, s1; str s0, [x23, #0x50]
     uint32_t w0, w1;
     memcpy(&w0, main + kSite, 4);
     memcpy(&w1, main + kSite + 4, 4);
@@ -181,10 +181,11 @@ bool patch_camera_aspect(const NnsdkHost& host, float aspect) {
 // the bottom band as on the console. After the last of them (main+0x33257c) a few instructions of ours scale the
 // viewport by the whole picture over that part (802 / 720 on 16:10; the width on a wider screen): 98 to 704, the
 // bands equal, the subtitles inside.
-bool patch_cinema_viewport(const NnsdkHost& host) {
+bool patch_cinema_viewport(const NnsdkHost& host, const Re6Version& ver) {
     auto* main = const_cast<uint8_t*>(host.main_base);
-    constexpr uint32_t kSite = 0x33257c, kFcvt = 0x1e38001b;  // fcvtzs w27, s0 (the bottom; w24 left, w25 right, w26 top)
-    constexpr uint32_t kRenderSlot = 0x2a5af08;                 // sRender's pointer (the code before reads it the same way)
+    const uint32_t kSite = ver.cinema_viewport;
+    constexpr uint32_t kFcvt = 0x1e38001b;   // fcvtzs w27, s0 (the bottom; w24 left, w25 right, w26 top)
+    const uint32_t kRenderSlot = ver.render;  // sRender's pointer (the code before reads it the same way)
     uint32_t w;
     memcpy(&w, main + kSite, 4);
     if (w != kFcvt) {
@@ -228,9 +229,10 @@ bool patch_cinema_viewport(const NnsdkHost& host) {
 // +0x48, mMaxFps +0x4c, mDeltaTime +0x78) measures each frame's step as elapsed time x mFps and waits until the step
 // reaches mFps / mMaxFps: mMaxFps 60 is the cap, and the game's speed doesn't depend on it. Its load of mMaxFps jumps to
 // a few instructions of ours that use g_re6_max_fps instead when it's above 0.
-bool patch_max_fps(const NnsdkHost& host) {
+bool patch_max_fps(const NnsdkHost& host, const Re6Version& ver) {
     auto* main = const_cast<uint8_t*>(host.main_base);
-    constexpr uint32_t kSite = 0x1626330, kLoad = 0xbd404e61;  // ldr s1, [x19, #0x4c]
+    const uint32_t kSite = ver.max_fps;
+    constexpr uint32_t kLoad = 0xbd404e61;  // ldr s1, [x19, #0x4c]
     uint32_t w;
     memcpy(&w, main + kSite, 4);
     if (w != kLoad) {
@@ -259,8 +261,10 @@ bool patch_max_fps(const NnsdkHost& host) {
 }  // namespace
 
 void apply_re6_display(const NnsdkHost& host) {
-    if (!host.main_base || memcmp(host.main_build_id, kBuildId, sizeof kBuildId) != 0) return;
-    printf("[re6] frame rates above 60: %s\n", patch_max_fps(host) ? "yes (the FPS limit sets the game's MaxFps)" : "no");
+    const Re6Version* ver = re6_version(host);
+    if (!ver) return;
+    printf("[re6] game version %s\n", ver->name);
+    printf("[re6] frame rates above 60: %s\n", patch_max_fps(host, *ver) ? "yes (the FPS limit sets the game's MaxFps)" : "no");
     // Base resolution in handheld mode (the settings menu, read at start): 720p is the game's; 540p for weak phones; 900p or 1080p without
     // docked mode (the window's textures are already docked-sized, 1920x1080).
     uint32_t bw = 1280, bh = 720;
@@ -297,25 +301,25 @@ void apply_re6_display(const NnsdkHost& host) {
     }
     auto* main = const_cast<uint8_t*>(host.main_base);
     const Patch patches[] = {
-        {0x1648e44, 0x5280a01a, movz_w(26, hw)},          // mov w26, #1280 (no size given)
-        {0x1648e48, 0x52805a19, movz_w(25, hh)},          // mov w25, #720
-        {0x1648e70, 0xb2190fea, movz_x(10, dw)},          // mov x10, #0x78000000780 (docked: 1920 ...)
-        {0x1648e74, 0xf2c0870a, movk_x_lsl32(10, dh)},    // movk x10, #0x438, lsl #32 (... x 1080)
-        {0x1648e88, 0x5280a00b, movz_w(11, hw)},          // mov w11, #1280 (handheld)
-        {0x1648e90, 0x52805a0b, movz_w(11, hh)},          // mov w11, #720
+        {ver->default_sizes[0], 0x5280a01a, movz_w(26, hw)},        // mov w26, #1280 (no size given)
+        {ver->default_sizes[1], 0x52805a19, movz_w(25, hh)},        // mov w25, #720
+        {ver->default_sizes[2], 0xb2190fea, movz_x(10, dw)},        // mov x10, #0x78000000780 (docked: 1920 ...)
+        {ver->default_sizes[3], 0xf2c0870a, movk_x_lsl32(10, dh)},  // movk x10, #0x438, lsl #32 (... x 1080)
+        {ver->default_sizes[4], 0x5280a00b, movz_w(11, hw)},        // mov w11, #1280 (handheld)
+        {ver->default_sizes[5], 0x52805a0b, movz_w(11, hh)},        // mov w11, #720
         // The sizes the game really uses: its renderer is created at main+0x34e288 with both sizes on the stack (the
         // table above is only the fallback when no sizes are given)
-        {0x34e214, 0xd280a00a, movz_x(10, hw)},           // mov x10, #1280         (handheld ...)
-        {0x34e23c, 0xf2c05a0a, movk_x_lsl32(10, hh)},     // movk x10, #0x2d0, lsl #32 (... x 720)
-        {0x34e21c, 0xb2190fe8, movz_x(8, dw)},            // mov x8, #0x78000000780 (docked: 1920 ...)
-        {0x34e220, 0xf2c08708, movk_x_lsl32(8, dh)},      // movk x8, #0x438, lsl #32 (... x 1080)
+        {ver->renderer_sizes[0], 0xd280a00a, movz_x(10, hw)},        // mov x10, #1280         (handheld ...)
+        {ver->renderer_sizes[1], 0xf2c05a0a, movk_x_lsl32(10, hh)},  // movk x10, #0x2d0, lsl #32 (... x 720)
+        {ver->renderer_sizes[2], 0xb2190fe8, movz_x(8, dw)},         // mov x8, #0x78000000780 (docked: 1920 ...)
+        {ver->renderer_sizes[3], 0xf2c08708, movk_x_lsl32(8, dh)},   // movk x8, #0x438, lsl #32 (... x 1080)
     };
     if (!write_code(main, patches, sizeof patches / sizeof patches[0])) return;
     bool camera = false;
     if (fit_screen) {
         nvn::g_picture_aspect = float(hw) / float(hh);
-        camera = patch_camera_aspect(host, float(hw) / float(hh));
-        printf("[re6] cutscenes centred: %s\n", patch_cinema_viewport(host) ? "yes" : "no");
+        camera = patch_camera_aspect(host, *ver, float(hw) / float(hh));
+        printf("[re6] cutscenes centred: %s\n", patch_cinema_viewport(host, *ver) ? "yes" : "no");
     }
     printf("[re6] sizes: docked %ux%u, handheld %ux%u (base %up)%s\n", dw, dh, hw, hh, bh,
            fit_screen ? (camera ? ", fullscreen fit with the cameras at the picture's shape"
@@ -331,8 +335,9 @@ void re6_debug_render_dump() {
     static int frame = 0;
     if (++frame % 120) return;
     const NnsdkHost& h = host();
-    if (!h.main_base || memcmp(h.main_build_id, kBuildId, sizeof kBuildId) != 0) return;
-    const uint8_t* r = *reinterpret_cast<uint8_t* const*>(h.main_base + 0x2a5af08);
+    const Re6Version* ver = re6_version(h);
+    if (!ver) return;
+    const uint8_t* r = *reinterpret_cast<uint8_t* const*>(h.main_base + ver->render);
     if (!r) return;
     const auto rect = [&](uint32_t o) {
         const int32_t* v = reinterpret_cast<const int32_t*>(r + o);
@@ -342,7 +347,7 @@ void re6_debug_render_dump() {
     rect(0xd40);
     rect(0xd50);
     rect(0xdb0);
-    if (const uint8_t* pr = *reinterpret_cast<uint8_t* const*>(h.main_base + 0x2a5bac0)) {
+    if (const uint8_t* pr = *reinterpret_cast<uint8_t* const*>(h.main_base + ver->primitive)) {
         const int32_t* v = reinterpret_cast<const int32_t*>(pr + 0x30);
         printf(" | sPrimitive layout %d virtual %dx%d", v[0], v[1], v[2]);
     }

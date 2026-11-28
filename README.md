@@ -15,8 +15,8 @@ port), changed to run Resident Evil 6.
 
 ## Quick start
 
-1. **Dump the game**: the `exefs` and `romfs` of Resident Evil 6 **base version 1.0.0** from your own Switch
-   ([how](#1-the-game-files)).
+1. **Dump the game**: the `exefs` and `romfs` of Resident Evil 6, **base 1.0.0 or the 1.0.2 update** (1.0.2 adds motion
+   aiming), from your own Switch ([how](#1-the-game-files)).
 2. **Install the app**: `re6port-vX.Y.Z.apk` from [Releases](https://github.com/MithrandirTheBrave/re6-recomp/releases);
    check its SHA-256.
 3. **First start**: allow file access → pick the game folder → pick a data folder → pick a GPU driver
@@ -46,15 +46,22 @@ About drivers:
 
 ## 1. The game files
 
-The app needs the **ExeFS** and **RomFS** of the **base game 1.0.0** (title ID `01002A000CD48000`, no update), from a
-copy you own:
+The app needs the **ExeFS** and **RomFS** of Resident Evil 6 (title ID `01002A000CD48000`), from a copy you own, in one of
+two versions:
+
+- **1.0.2** (recommended, the last update): the update's ExeFS, and the RomFS **with the update applied** (the base
+  RomFS merged with the update's). It adds motion aiming and fixes some Chinese text.
+- **1.0.0**: the base game's ExeFS and RomFS, no update.
+
+How:
 
 1. Use your own cartridge or eShop copy and your own Switch. **Don't download games or keys**; this project won't help
    with that.
-2. Dump the base game on your Switch with a backup tool such as nxdumptool.
+2. Dump the base game (and the 1.0.2 update, for 1.0.2) on your Switch with a backup tool such as nxdumptool.
 3. Dump that console's own `prod.keys` (e.g. Lockpick_RCM). They're for you only: never share them.
-4. With those keys, extract the base game's ExeFS and RomFS: "Dump ExeFS / RomFS" in an emulator you already use with
-   your keys, or `hactool` / `hactoolnet`.
+4. With those keys, extract the ExeFS and RomFS: "Dump ExeFS / RomFS" in an emulator you already use with your keys
+   (with the update installed there, for 1.0.2), or `hactool` / `hactoolnet` (for 1.0.2, the update's NCA with the base
+   NCA as its base).
 
 Check your local laws on backups first. The result (any folder names):
 
@@ -64,8 +71,9 @@ RE6 game folder
 └─ romfs   nativeNXx64/ (arc, etc, movie, sa, sound, sound_dlc, system, update, serial.srt …)
 ```
 
-The app checks `main`'s build ID (`2a797a895c35383b0c8052bc6e2b281b`) and `romfs/nativeNXx64/serial.srt`, and refuses
-another version.
+The app checks `main`'s build ID (1.0.0 `2a797a895c35383b0c8052bc6e2b281b`, 1.0.2 `061d2a06cd700785e987c42ce2d72231`)
+and `romfs/nativeNXx64/serial.srt`, and that the RomFS is the same version as the ExeFS (only 1.0.2's has
+`nativeNXx64/etc/strap_BM_NOMIP.tex`). Other versions are refused.
 
 ## 2. Install and first start
 
@@ -73,7 +81,7 @@ another version.
    `adb push exefs romfs /sdcard/RE6Port/game/` is much faster than MTP.
 2. Open **RE6 port** and follow it:
    - **File access**: allow "access to all files". The game only reads the game folder and only writes the data folder.
-   - **Game folder**: pick `RE6Port/game`; the app finds `exefs` and `romfs` and checks the version ("1.0.0 (base)").
+   - **Game folder**: pick `RE6Port/game`; the app finds `exefs` and `romfs` and checks the version ("1.0.0" or "1.0.2").
    - **Data folder**: for saves, settings, shader caches and logs; a folder of its own is best, e.g. `RE6Port/data`.
    - **GPU driver**: keep "System driver", or "Add driver (.zip)" to import Turnip and select it. You can change it later
      in Settings → System → GPU driver; it applies at the next start.
@@ -116,12 +124,28 @@ Tap the gear. Tabs along the top: **Controls**, **Graphics & Audio**, **Gameplay
   - **Aim assist** (off / weak / medium / strong): raising the gun snaps the crosshair to the nearest enemy's head and
     follows it; you can still adjust with the stick, and moving well off it lets go. The crosshair also slows on an
     enemy. The strength sets the snap's reach (10° / 20° / 35°) and how much it slows.
+  - **Motion sensor** (Aiming, off by default; 1.0.2): aim by turning and tilting the device. See
+    [Motion aiming](#motion-aiming-102).
   - **Cheats**: unlimited ammo, rapid fire, one-hit kills, unlimited health, unlimited stamina, enemies can't grab.
     Only on this device; turn them off for online play. One-hit kills makes any damage lethal, so a falling body can
     take out the enemies it brushes and crowds die in a chain.
   - Save export (Switch / Eden).
 - **Controls**: layout, edit layout, aim sensitivity, floating stick, function icons, controller settings.
 - **System**: GPU driver, menu language (English / 简体中文) and colours, performance and debug options.
+
+### Motion aiming (1.0.2)
+
+The 1.0.2 update aims by motion with Joy-Con; the port uses the device's own gyroscope for it:
+
+1. Settings → **Gameplay** → **Aiming** → turn **Motion sensor** on, then restart the game. The game now sees player 1
+   as a Joy-Con pair (it aims by motion only with Joy-Con), so some button prompts may show Joy-Con.
+2. In the game's **OPTIONS**, set **MOTION CONTROLS** to ON.
+3. In the same options, set the two motion **sensitivities** (horizontal and vertical). A save made with 1.0.0 has both
+   at 0, and then nothing moves; the middle of the range is a good start.
+4. Hold the device upright in front of you, raise the gun (ZL) and turn the device left and right, tilt it up and down.
+
+With Motion sensor off the device reads as lying still and the controller is the handheld (or the Pro Controller in
+docked mode), as before.
 
 ---
 
@@ -153,10 +177,14 @@ If the room isn't found:
 
 **Low frame rate?** Lower the base resolution or turn on low-end mode, and check the frame-rate cap.
 
-**"ExeFS not found" or wrong version?** Use the base 1.0.0 ExeFS (with `main` and `main.npdm`), not the update's.
+**"ExeFS not found" or wrong version?** Use the ExeFS of 1.0.0 or 1.0.2 (with `main` and `main.npdm`), and a RomFS of
+the same version (1.0.2: with the update applied).
+
+**Motion aiming does nothing?** It needs 1.0.2, Motion sensor on (and a restart), MOTION CONTROLS on and both motion
+sensitivities above 0 in the game's options ([Motion aiming](#motion-aiming-102)).
 
 **Limits for now**
-- Base game 1.0.0 only; update data isn't read. Support for the 1.0.2 update (which adds motion aiming) is planned.
+- Saves made with 1.0.2 may not load in 1.0.0.
 - Local multiplayer only.
 - With fullscreen fit some 2D menu text is stretched sideways (about 11 % on a 16:10 screen).
 - In-game web pages (e.g. the privacy policy) don't open and are skipped; friends, Nintendo Account and rumble are stubs.

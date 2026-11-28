@@ -14,7 +14,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
+#include "nnsdk/ini.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/types.h"
 
@@ -161,11 +163,23 @@ std::atomic<int64_t> g_sampling{0};
 
 bool handheld_connected() { return nnsdk::host().input != nullptr; }
 
+// With the motion sensor on (mhr.ini motion_sensor, read once at start): player 1's Joy-Con pair, detached (No1,
+// JoyDual), whatever the mode: RE6 aims by motion only with Joy-Con (main+0x35be00 in 1.0.2 wants the pad's style to
+// have JoyDual or JoyLeft), never with the handheld nor a Pro Controller.
+bool joycons() {
+    static const bool on = [] {
+        const bool m = nnsdk::ini::on("motion_sensor");
+        if (m) printf("[hid] motion sensor on: player 1 is a Joy-Con pair (No1, JoyDual)\n");
+        return m;
+    }();
+    return on;
+}
+
 // Docked (nnsdk::docked): the same input as player 1's Pro Controller (No1, FullKey) instead of the handheld
-NpadIdType player_id() { return nnsdk::docked() ? 0 : kNpadHandheld; }
+NpadIdType player_id() { return joycons() || nnsdk::docked() ? 0 : kNpadHandheld; }
 uint32_t style_of(NpadIdType id) {
     if (!handheld_connected() || id != player_id()) return 0;
-    return nnsdk::docked() ? kStyleFullKey : kStyleHandheld;
+    return joycons() ? kStyleJoyDual : nnsdk::docked() ? kStyleFullKey : kStyleHandheld;
 }
 
 // El estado de un estilo solo trae datos si es el que tiene el mando: GetNpadState(NpadFullKeyState*, Handheld) da en
@@ -226,6 +240,93 @@ uint32_t make_handle(uint32_t type, NpadIdType id, uint32_t index) { return type
 
 // Modo de asignación de los Joy-Con de No1..No8 (el portátil siempre va en dual): solo se guarda para devolverlo.
 std::atomic<int> g_assignment[8] = {};
+
+// ---- The six-axis sensor from the device's own (NnsdkInput's motion samples) ----
+//
+// The console's sensor, in its handheld axes (x to the right, y up, z out of the screen: the screen's axes the samples
+// come in): the angular velocity in turns/s (the device's rad/s over 2 pi), the acceleration in G with the console's
+// sign (-1 G along the axis that points up at rest: the device's m/s² over -9.8), the angle (the angular velocity
+// summed over time, in turns) and the direction: the sensor's x, y and z axes in the world's, starting as the world's
+// own and turned by each sample. Every new sample since the last read is taken in turn, so none is lost at 60 reads a
+// second against the sensor's ~200 samples.
+struct Motion {
+    std::mutex mutex;
+    uint64_t taken = 0;      // samples already applied
+    int64_t last_ns = 0;     // the last one's time
+    float gyro[3] = {}, accel[3] = {0, 0, -1}, angle[3] = {};
+    float dir[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // the x axis, the y axis, the z axis
+    int64_t checked_ns = 0;  // when motion_sensor was last read
+    bool off = false;
+} g_motion;
+
+// dir = dir x R(w dt): the sensor's own axes turned by its angular velocity (rad/s, in its axes) over dt seconds.
+void turn(float* dir, const float* w, float dt) {
+    const float ax = w[0] * dt, ay = w[1] * dt, az = w[2] * dt, th = std::sqrt(ax * ax + ay * ay + az * az);
+    if (th < 1e-9f) return;
+    const float kx = ax / th, ky = ay / th, kz = az / th, c = std::cos(th), s = std::sin(th), v = 1 - c;
+    const float r[9] = {c + kx * kx * v,      kx * ky * v - kz * s, kx * kz * v + ky * s,   // rows of R
+                        ky * kx * v + kz * s, c + ky * ky * v,      ky * kz * v - kx * s,
+                        kz * kx * v - ky * s, kz * ky * v + kx * s, c + kz * kz * v};
+    float out[9];
+    for (int col = 0; col < 3; col++)  // new axis col = sum over k of axis k x R[k][col]
+        for (int i = 0; i < 3; i++)
+            out[col * 3 + i] = dir[0 + i] * r[0 * 3 + col] + dir[3 + i] * r[1 * 3 + col] + dir[6 + i] * r[2 * 3 + col];
+    // Keep the axes square and of length 1 (the rounding adds up): x, then z = x by y, then y = z by x.
+    float* x = out; float* y = out + 3; float* z = out + 6;
+    auto norm = [](float* a) {
+        const float n = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        if (n > 0) a[0] /= n, a[1] /= n, a[2] /= n;
+    };
+    norm(x);
+    z[0] = x[1] * y[2] - x[2] * y[1], z[1] = x[2] * y[0] - x[0] * y[2], z[2] = x[0] * y[1] - x[1] * y[0];
+    norm(z);
+    y[0] = z[1] * x[2] - z[2] * x[1], y[1] = z[2] * x[0] - z[0] * x[2], y[2] = z[0] * x[1] - z[1] * x[0];
+    memcpy(dir, out, sizeof out);
+}
+
+// The new samples into g_motion (its mutex held). False with the setting off or no samples yet (lying still then).
+bool take_motion() {
+    NnsdkInput* in = nnsdk::host().input;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+    if (now - g_motion.checked_ns > 1'000'000'000) {  // (the menu's switch, once a second)
+        g_motion.checked_ns = now;
+        g_motion.off = !nnsdk::ini::on("motion_sensor");
+    }
+    if (!in || g_motion.off) return false;
+    const uint64_t count = in->motion_count.load(std::memory_order_acquire);
+    if (count == 0) return false;
+    uint64_t first = g_motion.taken;
+    if (count - first > NnsdkInput::kMotionSamples) first = count - NnsdkInput::kMotionSamples;  // (fell behind: the latest)
+    constexpr float kTurn = 1.0f / 6.2831853f, kG = -1.0f / 9.80665f;
+    for (uint64_t i = first; i < count; i++) {
+        NnsdkInput::MotionSample s = in->motion[i % NnsdkInput::kMotionSamples];
+        // As a Joy-Con (joycons()): RE6 turns the view by the z rate (main+0x35c18c in 1.0.2, with the pad a Joy-Con)
+        // and raises it by the x rate, as for a Joy-Con pointed ahead. The device held upright in front of you is that
+        // Joy-Con: its x the screen's x, its z the screen's up with the sign the game turns the right way by (tried on
+        // the Y700, 2026-11-28: z = the screen's up turned the view the wrong way), its y into the screen.
+        if (joycons()) {
+            const float gy = s.gyro[1], gz = s.gyro[2], ay = s.accel[1], az = s.accel[2];
+            s.gyro[1] = -gz, s.gyro[2] = -gy;
+            s.accel[1] = -az, s.accel[2] = ay;
+        }
+        float dt = g_motion.last_ns ? float(s.time_ns - g_motion.last_ns) * 1e-9f : 0.0f;
+        if (dt < 0 || dt > 0.1f) dt = 0;  // (the first one, or after a pause: no jump)
+        g_motion.last_ns = s.time_ns;
+        for (int k = 0; k < 3; k++) {
+            g_motion.gyro[k] = s.gyro[k] * kTurn;
+            g_motion.accel[k] = s.accel[k] * kG;
+            g_motion.angle[k] += g_motion.gyro[k] * dt;
+        }
+        turn(g_motion.dir, s.gyro, dt);
+    }
+    if (!g_motion.taken)
+        printf("[hid] motion sensor: the device's (first read: %.2f %.2f %.2f turns/s, %.2f %.2f %.2f G)\n", g_motion.gyro[0],
+               g_motion.gyro[1], g_motion.gyro[2], g_motion.accel[0], g_motion.accel[1], g_motion.accel[2]);
+    g_motion.taken = count;
+    return true;
+}
 
 }  // namespace
 
@@ -405,16 +506,34 @@ void StartSixAxisSensor(const SixAxisSensorHandle&) {}
 void StopSixAxisSensor(const SixAxisSensorHandle&) {}
 void SetGyroscopeZeroDriftMode(const SixAxisSensorHandle&, const GyroscopeZeroDriftMode&) {}
 
-// En reposo y plano: solo la gravedad (-1 G en z), sin giro y con los ejes del mando alineados con los del mundo. Así
-// GetQuaternion da la identidad y nada que use el giroscopio se mueve solo.
+// The device's own sensor (take_motion), for both Joy-Con of the pair; without one, with the setting off or before its
+// first sample: at rest and
+// flat, only gravity (-1 G in z), not turning, the axes the world's (so nothing that reads it moves by itself).
 void GetSixAxisSensorState(SixAxisSensorState* out, const SixAxisSensorHandle& handle) {
     memset(out, 0, sizeof *out);
     out->sampling_number = sample_clock();
     out->delta_time = 5'000'000;
     if ((handle.storage >> 8 & 0xFF) != player_id() || !handheld_connected()) return;
-    out->acceleration[2] = -1.0f;
-    out->direction[0] = out->direction[4] = out->direction[8] = 1.0f;
     out->attributes = 1;
+    std::lock_guard lock(g_motion.mutex);
+    if (!take_motion()) {
+        out->acceleration[2] = -1.0f;
+        out->direction[0] = out->direction[4] = out->direction[8] = 1.0f;
+        return;
+    }
+    memcpy(out->acceleration, g_motion.accel, sizeof out->acceleration);
+    memcpy(out->angular_velocity, g_motion.gyro, sizeof out->angular_velocity);
+    memcpy(out->angle, g_motion.angle, sizeof out->angle);
+    memcpy(out->direction, g_motion.dir, sizeof out->direction);
+}
+
+// At rest: hardly turning (under 0.01 turns/s, about 3.6 degrees a second, on every axis).
+bool IsSixAxisSensorAtRest(const SixAxisSensorHandle&) {
+    std::lock_guard lock(g_motion.mutex);
+    if (!take_motion()) return true;
+    for (float w : g_motion.gyro)
+        if (std::fabs(w) > 0.01f) return false;
+    return true;
 }
 
 // La misma cuenta que el SDK: las cuatro estimaciones de (x, y, z, w) a partir de la matriz de dirección, se queda la

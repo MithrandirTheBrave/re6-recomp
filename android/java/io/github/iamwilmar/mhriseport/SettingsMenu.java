@@ -2001,6 +2001,11 @@ final class SettingsMenu {
                         return 0;
                     }
                 }, v -> ini.set("aim_assist", v == 0 ? null : String.valueOf(v)));
+        flag(tr("Motion sensor", "体感（陀螺仪）"), tr("Turning and tilting the device aims, like detached Joy-Con: the "
+                + "game sees player 1 as a Joy-Con pair (it aims by motion only with Joy-Con). Game version 1.0.2; turn "
+                + "MOTION CONTROLS on in the game's options. Button prompts may show Joy-Con. Restart the game to apply.",
+                "转动、倾斜设备来瞄准，效果和拆下的 Joy-Con 一样：游戏会把 1 号手柄当成一对 Joy-Con（它只在 Joy-Con 下支持体感瞄准）。需要游戏 1.0.2 版，并在游戏选项里打开 MOTION CONTROLS。按键提示可能显示为 Joy-Con 样式。重启游戏后生效。"),
+                "motion_sensor", false);
     }
 
     private void buildSaves() {

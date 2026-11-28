@@ -3,8 +3,8 @@
      which loads the game. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.iamwilmar.mhriseport"
-    android:versionCode="108"
-    android:versionName="0.1.8">
+    android:versionCode="109"
+    android:versionName="0.1.9">
 
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="33" />
     <!-- Reads the game files wherever the user put them: SetupActivity asks for it (or adb appops, tools/apk.sh). -->

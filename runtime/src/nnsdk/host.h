@@ -24,6 +24,16 @@ struct NnsdkInput {
     // llega la tecla BACK): abre o cierra el panel del HUD. En los 32 bits altos, el touch_serial del toque que lo hizo; en
     // los bajos, una cuenta que sube con cada gesto.
     std::atomic<uint64_t> hud_gesture{0};
+    // The device's motion sensor (android/java Motion.java, through the loader): the latest samples, sample i in
+    // motion[i % kMotionSamples]; motion_count counts every sample written and goes up after it is. In the screen's axes
+    // (x to the right, y up, z out of the screen): the gyroscope in rad/s, the acceleration in m/s² (+9.8 up at rest),
+    // the time in ns (the sensor's clock). Read by nn::hid's six-axis sensor (hid.cpp).
+    static constexpr int kMotionSamples = 64;
+    struct MotionSample {
+        float gyro[3], accel[3];
+        int64_t time_ns;
+    } motion[kMotionSamples] = {};
+    std::atomic<uint64_t> motion_count{0};
 };
 
 // La ventana de Android: se destruye al irse la app a segundo plano (o al apagar la pantalla) y llega otra al volver.
