@@ -182,11 +182,17 @@ bool deferred(VkCommandBuffer cmd) { return cmd && cmd == Q.cmd.load(std::memory
 // ---- the replay thread ----
 void replay_loop() {
     pthread_setname_np(pthread_self(), "NvnRecord");
-    // On the big cores (the fastest, as NvnSubmit): the other one
+    // On the fastest cores, beside NvnSubmit, when there are two or more of them (the two prime cores of a Snapdragon 8
+    // Elite). With one fastest core (1 prime + 4 performance + 3 small: a Snapdragon 8 Gen 2), not on it: Android puts
+    // NvnSubmit, the busier of the two, there, and with this thread tied to the same core they took turns on it (RE6's
+    // Mercenaries on an Odin 2, 5000 draws a frame, 2026-11-29: NvnSubmit 77 % and this one 46 % of one core; 4.8 us of
+    // executor a draw, 4.3 with this thread on the four performance cores and NvnSubmit alone on the prime). So then:
+    // the next cores down, if they aren't the slowest ones.
     {
-        long best = 0;
-        cpu_set_t big;
-        CPU_ZERO(&big);
+        long best = 0, lowest = 0, next = 0;
+        cpu_set_t fastest, second;
+        CPU_ZERO(&fastest);
+        CPU_ZERO(&second);
         const int n = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
         std::vector<long> freq(n, 0);
         for (int i = 0; i < n; i++) {
@@ -197,10 +203,16 @@ void replay_loop() {
                 fclose(f);
             }
             best = std::max(best, freq[i]);
+            if (freq[i] && (!lowest || freq[i] < lowest)) lowest = freq[i];
         }
         for (int i = 0; i < n; i++)
-            if (best && freq[i] == best) CPU_SET(i, &big);
-        if (CPU_COUNT(&big) > 0) sched_setaffinity(0, sizeof big, &big);
+            if (freq[i] < best && freq[i] > lowest) next = std::max(next, freq[i]);
+        for (int i = 0; i < n; i++) {
+            if (best && freq[i] == best) CPU_SET(i, &fastest);
+            if (next && freq[i] == next) CPU_SET(i, &second);
+        }
+        const cpu_set_t& mine = CPU_COUNT(&fastest) == 1 && CPU_COUNT(&second) >= 2 ? second : fastest;
+        if (CPU_COUNT(&mine) > 0) sched_setaffinity(0, sizeof mine, &mine);
     }
     for (;;) {
         // Wait for work (spin a little first: the writer is usually just ahead)
