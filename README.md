@@ -121,13 +121,17 @@ Tap the gear. Tabs along the top: **Controls**, **Graphics & Audio**, **Gameplay
 - **Graphics & Audio**: aspect ratio ("Fullscreen fit" fills a screen that isn't 16:9), base resolution (360p–1080p),
   frame-rate cap (up to 144), low-end mode, FPS counter, filters.
 - **Gameplay**:
-  - **Aim assist** (off / weak / medium / strong): raising the gun snaps the crosshair to the nearest enemy's head and
-    follows it; you can still adjust with the stick, and moving well off it lets go. The crosshair also slows on an
-    enemy. The strength sets the snap's reach (10° / 20° / 35°) and how much it slows.
+  - **Aim assist** (off / weak / medium / strong): raising the gun snaps the crosshair to the head of the nearest enemy
+    you can see and follows it; you can still adjust with the stick, and moving well off it lets go. The crosshair also
+    slows on an enemy. An enemy behind a wall, a door or another enemy isn't picked (if only part of it shows, that
+    part is aimed at), and one lying on the floor only when nobody nearer is on their feet. Creatures with no head to
+    hit are aimed at a body part taken from the game's own hit data. The strength sets the snap's reach (10° / 20° /
+    35°) and how much it slows.
   - **Motion sensor** (Aiming, off by default; 1.0.2): aim by turning and tilting the device. See
     [Motion aiming](#motion-aiming-102).
-  - **Cheats**: unlimited ammo, rapid fire, one-hit kills, unlimited health, unlimited stamina, enemies can't grab.
-    Only on this device; turn them off for online play. One-hit kills makes any damage lethal, so a falling body can
+  - **Cheats**: unlimited ammo, rapid fire, one-hit kills, unlimited health, unlimited stamina, enemies can't grab,
+    and a clock that doesn't run down in The Mercenaries and the other Extra Content modes (time bonuses still add;
+    leave the stage from the pause menu). Only on this device; turn them off for online play. One-hit kills makes any damage lethal, so a falling body can
     take out the enemies it brushes and crowds die in a chain.
   - Save export (Switch / Eden).
 - **Controls**: layout, edit layout, aim sensitivity, floating stick, function icons, controller settings.
