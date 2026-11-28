@@ -40,6 +40,7 @@ add_library(nnsdk SHARED
   src/nnsdk/re6_extra.cpp
   src/nnsdk/re6_aim.cpp
   src/nnsdk/re6_cheats.cpp
+  src/nnsdk/re6_sight.cpp
   src/nnsdk/re6_probe.cpp
   src/nnsdk/re6_enemies.cpp
   src/nnsdk/re6_display.cpp
@@ -77,6 +78,7 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/vertex_fetch.cpp
   src/nnsdk/nvn/present_image.cpp
   src/nnsdk/nvn/present_probe.cpp
+  src/nnsdk/nvn/sight_probe.cpp
   src/nnsdk/nvn/vk.cpp
   src/nnsdk/nvn/window.cpp
   src/nnsdk/nvn/hud.cpp

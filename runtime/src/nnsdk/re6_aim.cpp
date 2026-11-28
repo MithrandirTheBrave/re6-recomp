@@ -35,6 +35,7 @@
 
 #include "nnsdk/host.h"
 #include "nnsdk/ini.h"
+#include "nnsdk/re6_sight.h"
 #include "nnsdk/re6_version.h"
 #include "nnsdk/runtime.h"
 
@@ -413,9 +414,12 @@ template <class F> void each_unit(F&& f) {
     }
 }
 
-// The enemy's head: joint 4 of its skeleton (the top of the neck chain for every enemy seen: about 156 cm on a standing
-// zombie, 37 cm on one crawling). The skeleton: +0x568 the joints (0xc0 bytes each, the world position at +0x50),
-// +0x560 how many (u32). Without one, kAimHeight above its feet (+0x60).
+// The enemy's skeleton: +0x568 the joints, +0x560 how many (u32). A joint is 0xc0 bytes: +0x10 its length (from its
+// parent; float), +0x14 how deep it is in the tree (u32), +0x50 its world position (x, y, z, 1), +0xa1 its parent's
+// index (u8; 0xff: none) and +0xa3 its number (u8): what the bone is for, the same in every model that shares
+// animations (in a person's: 1 the hips, 2 and 3 the spine, 4 the head, 5 to 13 the arms, 16 to 23 the legs). The
+// numbers and parents are the model file's (.mod: checked on the zombie, the dog and the crow, 2026-11-29), and the hit
+// shapes (soft\chara\em\emNNNN\hit\emNNNN, rHitGeometry) name their bones by them.
 struct Skeleton {
     uint32_t count, pad;
     uint64_t joints;
@@ -425,18 +429,212 @@ Skeleton skeleton_of(uint64_t e) {  // (+0x560 and +0x568, in one read)
     if (!peek(e + 0x560, &k, sizeof k)) k = {};
     return k;
 }
+struct Bone {
+    uint32_t depth;
+    int parent;
+    float length;
+    Vec at;
+    uint8_t number;
+};
+// The whole skeleton, in one read; false if it can't be had (or is more than 256 joints).
+bool bones_of(const Skeleton& sk, std::vector<Bone>& out) {
+    static thread_local std::vector<uint8_t> raw;
+    out.clear();
+    if (!sk.joints || sk.count < 2 || sk.count > 256) return false;
+    raw.resize(size_t{sk.count} * 0xc0);
+    if (!peek(sk.joints, raw.data(), raw.size())) return false;
+    for (uint32_t k = 0; k < sk.count; ++k) {
+        const uint8_t* j = raw.data() + size_t{k} * 0xc0;
+        Bone b{};
+        float w[4];
+        memcpy(&b.length, j + 0x10, 4);
+        memcpy(&b.depth, j + 0x14, 4);
+        memcpy(w, j + 0x50, sizeof w);
+        if (b.depth > 64) return false;
+        b.at = {w[0], w[1], w[2]};
+        b.parent = j[0xa1] < k ? j[0xa1] : -1;
+        b.number = j[0xa3];
+        out.push_back(b);
+    }
+    return true;
+}
+
+// The skeleton as a tree, for the two walks below. Limbs come in pairs (two children of a joint with the same length,
+// in different places: arms, legs, wings, ears); the spine doesn't.
+struct Tree {
+    const std::vector<Bone>& bones;
+    std::vector<std::vector<int>> children;
+    explicit Tree(const std::vector<Bone>& b) : bones(b), children(b.size()) {
+        for (int k = 1; k < static_cast<int>(b.size()); ++k)
+            if (b[k].parent >= 0) children[b[k].parent].push_back(k);
+    }
+    bool paired(int k) const {
+        if (bones[k].parent < 0) return false;
+        for (int o : children[bones[k].parent]) {
+            if (o == k) continue;
+            const Vec d = bones[o].at - bones[k].at;
+            if (std::fabs(bones[o].length - bones[k].length) <= 1e-3f * std::fmax(1.0f, bones[k].length) && dot(d, d) > 1.0f) return true;
+        }
+        return false;
+    }
+    std::vector<int> onward(int k) const {  // the unpaired children of k with children of their own
+        std::vector<int> next;
+        for (int c : children[k])
+            if (!children[c].empty() && !paired(c)) next.push_back(c);
+        return next;
+    }
+    // From k, for as long as there is just one way onward, and no further than `reach` from k (0: any distance)
+    int walk(int k, float reach = 0.0f) const {
+        const int start = k;
+        for (std::vector<int> next = onward(k); next.size() == 1; next = onward(k)) {
+            const Vec d = bones[next[0]].at - bones[start].at;
+            if (reach > 0.0f && dot(d, d) > reach * reach) break;
+            k = next[0];
+        }
+        return k;
+    }
+    float longest() const {  // the two joints furthest apart
+        float most = 0;
+        for (size_t i = 0; i < bones.size(); ++i)
+            for (size_t j = i + 1; j < bones.size(); ++j) {
+                const Vec d = bones[i].at - bones[j].at;
+                most = std::fmax(most, dot(d, d));
+            }
+        return std::sqrt(most);
+    }
+    int with_number(int number) const {
+        for (int k = 0; k < static_cast<int>(bones.size()); ++k)
+            if (bones[k].number == number) return k;
+        return -1;
+    }
+};
+
+// For an enemy with no head to shoot at (its model has no bone number 4, or none of its damage shapes is on it): what
+// to aim at instead, by the class's number (uEmNNNN) and the bones' numbers, from each one's hit shapes (the first group
+// with attribute 2, "DAMAGE"). `weak`: a shape with its third part number set (the Shrieker's sac, the flesh under the
+// Napad's shell and the like are marked so; taken as its weak point), the biggest of them; otherwise the biggest shape
+// it has (its body). b: the shape's other end (-1: a sphere on a alone): the aim is halfway between the two.
+// Made from the game's own files (2026-11-29: every uEm*.arc's models and hit shapes, 91 enemies with shapes); none of
+// these has been tried in play.
+struct AimBones {
+    int cls, a, b;
+    bool weak;
+};
+constexpr AimBones kAimBones[] = {
+    {2000, 25, -1, true}, {2010, 109, -1, true}, {2020, 80, 83, false}, {2030, 25, -1, true}, {2100, 13, 14, false}, {2140, 28, -1, false},
+    {2200, 102, 15, false}, {2220, 16, 29, true}, {2230, 20, 21, false}, {2300, 15, 25, true}, {2310, 15, 5, false}, {2320, 25, -1, false},
+    {3100, 32, 34, false}, {4710, 49, -1, false}, {5500, 5, 10, false}, {6201, 53, -1, true}, {6300, 121, -1, true}, {6552, 23, 24, true},
+    {7010, 10, 30, false}, {7011, 50, 51, false}, {7020, 10, -1, false}, {7030, 10, -1, false}, {7040, 54, 55, false}, {7050, 10, -1, false},
+    {7060, 136, -1, false}, {7070, 10, -1, false}, {7900, 0, -1, false}, {8010, 77, 82, false},
+};
+
+// Where to aim on this skeleton, as one joint or halfway between two (second: -1 for one).
+//  1. The class is in kAimBones: those bones.
+//  2. It has a bone number 4: from it, on along the spine for as long as there is just one way (a person's 4 is the head
+//     itself; the dog's is its neck, and the walk ends on its head, 16 cm on), but no further than 15 % of the
+//     skeleton's length: on some creatures the one way on from 4 is a tentacle or a tail (20 m of it on one of them).
+//     Seen on the skeletons of the zombies, the J'avo, the Napad, the Whopper and the giants (the Ogroman, HAOS, the
+//     24 m ones): the head in all of them.
+//  3. No number 4 (creatures, things): from the root, the same walk down each of its ways, the deepest end. (This alone
+//     was the rule at first: right on zombies, dogs and crows, a chest or a foot on the J'avo and the giants.)
+//  4. Nothing: the highest joint.
+struct AimJoints {
+    int first = -1, second = -1;
+};
+AimJoints aim_joints(const std::vector<Bone>& bones, int cls) {
+    const Tree tree(bones);
+    for (const AimBones& t : kAimBones) {
+        if (t.cls != cls) continue;
+        const int a = tree.with_number(t.a);
+        if (a >= 0) return {a, t.b >= 0 ? tree.with_number(t.b) : -1};
+    }
+    if (const int head = tree.with_number(4); head > 0) return {tree.walk(head, 0.15f * tree.longest()), -1};
+    int best = -1;
+    for (int start : tree.onward(0)) {
+        const int k = tree.walk(start);
+        if (best < 0 || bones[k].depth > bones[best].depth) best = k;
+    }
+    if (best >= 0 && bones[best].depth >= 2) return {best, -1};
+    for (int k = 0; k < static_cast<int>(bones.size()); ++k)
+        if (best < 0 || bones[k].at.y > bones[best].at.y) best = k;
+    return {best, -1};
+}
+
+// The class's number: 5210 for uEm5210 (remembered by vtable), or -1.
+int class_number(uint64_t e) {
+    static std::unordered_map<uint64_t, int> known;
+    static std::mutex m;
+    const uint64_t vt = rd<uint64_t>(e);
+    {
+        std::lock_guard lock(m);
+        if (auto it = known.find(vt); it != known.end()) return it->second;
+    }
+    const std::string name = dti_name(dti_of_vt(vt));
+    const int number = name.compare(0, 3, "uEm") == 0 && name.size() >= 7 ? atoi(name.c_str() + 3) : -1;
+    if (in_main(vt)) {
+        std::lock_guard lock(m);
+        known[vt] = number;
+    }
+    return number;
+}
+
+// aim_joints of this enemy's skeleton, remembered by where the skeleton is (asked again every 2 s: the place may go to
+// another enemy's).
+AimJoints aim_of(uint64_t e, const Skeleton& sk) {
+    struct Known {
+        uint32_t count;
+        AimJoints aim;
+        int64_t until;
+    };
+    static std::unordered_map<uint64_t, Known> known;
+    static std::mutex m;
+    const int64_t t = now_ns();
+    {
+        std::lock_guard lock(m);
+        if (auto it = known.find(sk.joints); it != known.end() && it->second.count == sk.count && t < it->second.until)
+            return it->second.aim;
+    }
+    static thread_local std::vector<Bone> bones;
+    const AimJoints aim = bones_of(sk, bones) ? aim_joints(bones, class_number(e)) : AimJoints{};
+    std::lock_guard lock(m);
+    if (known.size() > 512) known.clear();
+    known[sk.joints] = {sk.count, aim, t + 2'000'000'000};
+    return aim;
+}
+
+// Where to aim on the enemy: its head, or what stands for it (see aim_joints). Without a skeleton, kAimHeight above
+// its feet (+0x60).
 bool head_of(uint64_t e, Vec& p) {
     const Skeleton sk = skeleton_of(e);
-    const uint64_t joints = sk.joints;
-    const uint32_t count = sk.count;
+    const AimJoints aim = sk.joints && sk.count > 1 && sk.count < 512 ? aim_of(e, sk) : AimJoints{};
     float w[4];
-    if (joints && count > 5 && count < 512 && peek(joints + 4 * 0xc0 + 0x50, w, sizeof w) && w[3] == 1.0f) {
+    if (aim.first >= 0 && peek(sk.joints + size_t(aim.first) * 0xc0 + 0x50, w, sizeof w) && w[3] == 1.0f) {
         p = {w[0], w[1], w[2]};
+        float v[4];
+        if (aim.second >= 0 && peek(sk.joints + size_t(aim.second) * 0xc0 + 0x50, v, sizeof v) && v[3] == 1.0f)
+            p = {(w[0] + v[0]) * 0.5f, (w[1] + v[1]) * 0.5f, (w[2] + v[2]) * 0.5f};
         return true;
     }
     if (!peek(e + 0x60, &p, sizeof p)) return false;
     p.y += kAimHeight;
     return true;
+}
+
+// Is it lying down (knocked down, or one of the zombies that lie about until someone comes near: alive to the game, a
+// corpse to the eye)? Its skeleton is less than three tenths as tall as it is long. (A dog on its feet is about half as
+// tall as it is long, a zombie on its feet nearly all of it, one on the floor a fifth.)
+bool lying(uint64_t e) {
+    static thread_local std::vector<Bone> bones;
+    if (!bones_of(skeleton_of(e), bones)) return false;
+    float low = 1e30f, high = -1e30f, longest = 0;
+    for (const Bone& b : bones) low = std::fmin(low, b.at.y), high = std::fmax(high, b.at.y);
+    for (size_t i = 0; i < bones.size(); ++i)
+        for (size_t j = i + 1; j < bones.size(); ++j) {
+            const Vec d = bones[i].at - bones[j].at;
+            longest = std::fmax(longest, dot(d, d));
+        }
+    longest = std::sqrt(longest);
+    return longest > 60.0f && high - low < 0.3f * longest;
 }
 
 // Alive: the hit points the damage code uses (0x970c40: s16 +0x1368 now, +0x136a the most; the player's are the same
@@ -464,16 +662,132 @@ bool still_there(uint64_t e) {
     return kind_of(rd<uint64_t>(e)).enemy && alive(e);
 }
 
-// The enemy whose head is nearest the crosshair inside the cone, or 0.
-uint64_t pick_target(uint64_t cam, float cone_deg) {
+// ---- What the camera can see (re6_sight.h) ----
+// What the renderer finds of each enemy in front of the camera, at two points: its head and kChestBelow under it. An
+// enemy with both behind something (a wall, a door, a pillar, someone else) is not locked onto, and the player's stick
+// isn't slowed on it; one whose head is hidden but not what is under it is aimed at there (the head would put the
+// crosshair on the wall). Kept up by the aim's thread (watch_sight) whether or not ZL is held, so that the press finds
+// it ready; an enemy the renderer has said nothing of yet is Unknown (the press waits a moment for it: see
+// re6_aim_sticks).
+constexpr float kChestBelow = 30.0f;
+enum class Seeing : uint8_t { Unknown, Head, Chest, Hidden };
+struct Seen {
+    uint64_t e;
+    Seeing what;
+};
+std::mutex g_seen_m;
+std::vector<Seen> g_seen;
+Seeing seeing(uint64_t e) {
+    std::lock_guard lock(g_seen_m);
+    for (const Seen& s : g_seen)
+        if (s.e == e) return s.what;
+    return Seeing::Unknown;
+}
+bool hidden(uint64_t e) { return seeing(e) == Seeing::Hidden; }
+const char* seeing_name(Seeing s) {
+    return s == Seeing::Head ? "seen" : s == Seeing::Chest ? "seen below the head" : s == Seeing::Hidden ? "HIDDEN" : "not known yet";
+}
+
+// The aim's thread, every 20 ms: the renderer's last answers into g_seen, then who to ask about next: the nearest
+// hostile enemies in front of the camera, two points each. A point is hidden after two answers running, or at the first
+// if nothing was known of it (an enemy that has just come into view: the press may come at once); seen again at once.
+// One the renderer can say nothing of (off the screen, or behind the player's own back) stays as it was.
+void watch_sight(uint64_t cam) {
+    static uint64_t serial = 0;
+    struct Track {
+        bool known[2] = {}, hid[2] = {}, asked = false;  // [0] the head, [1] under it
+        int strikes[2] = {};
+    };
+    static std::unordered_map<uint64_t, Track> tracks;
+    struct Candidate {
+        float dist;
+        uint64_t e;
+        Vec head;
+    };
+    static std::vector<Candidate> near;
+    Vec pos, look;
+    if (!cam || !enemy_class() || !peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) {
+        re6_sight_ask(nullptr, 0);
+        tracks.clear();
+        std::lock_guard lock(g_seen_m);
+        g_seen.clear();
+        return;
+    }
+    SightAnswer answers[kSightPoints];
+    uint64_t now_serial = 0;
+    const int n = re6_sight_answers(answers, kSightPoints, &now_serial);
+    if (now_serial != serial) {
+        serial = now_serial;
+        for (auto& [e, t] : tracks) t.asked = false;
+        for (int i = 0; i < n; i++) {
+            Track& t = tracks[answers[i].id & ~1ull];
+            const int p = static_cast<int>(answers[i].id & 1);
+            t.asked = true;
+            if (answers[i].sight == Sight::Seen) {
+                t.known[p] = true, t.hid[p] = false, t.strikes[p] = 0;
+            } else if (answers[i].sight == Sight::Hidden && ++t.strikes[p] >= (t.known[p] ? 2 : 1)) {
+                t.known[p] = t.hid[p] = true;
+            }
+        }
+        std::erase_if(tracks, [](const auto& kv) { return !kv.second.asked; });
+        std::vector<Seen> now;
+        for (const auto& [e, t] : tracks) {
+            const bool head_seen = t.known[0] && !t.hid[0], head_hid = t.known[0] && t.hid[0];
+            const bool chest_seen = t.known[1] && !t.hid[1], chest_hid = t.known[1] && t.hid[1];
+            const Seeing what = head_seen ? Seeing::Head
+                                : head_hid ? (chest_seen ? Seeing::Chest : Seeing::Hidden)
+                                : chest_seen ? Seeing::Head : chest_hid ? Seeing::Hidden : Seeing::Unknown;
+            if (what != Seeing::Unknown) now.push_back({e, what});
+        }
+        std::lock_guard lock(g_seen_m);
+        g_seen.swap(now);
+    }
+    const Vec f = unit(look - pos);
+    const float wide = std::cos(50.0f * kPiF / 180.0f);
+    near.clear();
+    each_unit([&](uint64_t e, uint64_t vt) {
+        if (!kind_of(vt).hostile || !alive(e)) return true;
+        Vec p;
+        if (!head_of(e, p)) return true;
+        const Vec d = p - pos;
+        const float dist = std::sqrt(dot(d, d));
+        if (dist >= 50.0f && dist <= kMaxDistance && dot(d, f) / dist >= wide) near.push_back({dist, e, p});
+        return true;
+    });
+    const size_t most = kSightPoints / 2;
+    if (near.size() > most) {
+        std::nth_element(near.begin(), near.begin() + most, near.end(),
+                         [](const Candidate& a, const Candidate& b) { return a.dist < b.dist; });
+        near.resize(most);
+    }
+    SightPoint points[kSightPoints];
+    int k = 0;
+    for (const Candidate& c : near) {
+        points[k++] = {c.e, c.head.x, c.head.y, c.head.z};
+        points[k++] = {c.e | 1, c.head.x, c.head.y - kChestBelow, c.head.z};
+    }
+    re6_sight_ask(points, k);
+}
+
+// The enemy to lock onto when ZL goes down, or 0: of those inside the cone that the camera can see, the nearest, with
+// the crosshair's side counting for less. Each one's distance is stretched by how far off the crosshair it is, up to
+// three times at the cone's edge: an enemy at arm's length wins wherever it is in the cone, of two as far away the one
+// nearer the crosshair wins, and a far one wins only with the crosshair on it and the near ones well to the side. (It
+// was the one nearest the crosshair whatever the distance, behind a wall or not: a far enemy, or the wall in front of
+// one, with others at hand.) With `log`, each one considered goes to the log. *unsure: the one picked is one the
+// renderer has said nothing of yet.
+uint64_t pick_target(uint64_t cam, float cone_deg, bool log = false, bool* unsure = nullptr) {
     Vec pos, look;
     if (!peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) return 0;
     const Vec f = unit(look - pos);
     if (dot(f, f) < 0.5f) return 0;
     if (!enemy_class()) return 0;
-    const float cone = std::cos(cone_deg * kPiF / 180.0f);
+    const float cone = cone_deg * kPiF / 180.0f, cone_cos = std::cos(cone);
     uint64_t best = 0;
-    float best_cos = cone;
+    float best_score = 1e30f;
+    bool best_unsure = false;
+    SightAnswer answers[kSightPoints];
+    const int answered = log ? re6_sight_answers(answers, kSightPoints, nullptr) : 0;
     each_unit([&](uint64_t e, uint64_t vt) {
         if (!kind_of(vt).hostile || !alive(e)) return true;
         Vec p;
@@ -482,10 +796,34 @@ uint64_t pick_target(uint64_t cam, float cone_deg) {
         const float dist = std::sqrt(dot(d, d));
         if (dist < 50.0f || dist > kMaxDistance) return true;
         const float c = dot(d, f) / dist;
-        if (c > best_cos) best_cos = c, best = e;
+        if (c <= cone_cos) return true;
+        const float angle = std::acos(std::fmin(1.0f, c));
+        const bool down = lying(e);
+        // (one on the floor counts as three times as far: taken only with nobody on their feet at hand)
+        const float score = dist * (1.0f + 2.0f * angle / cone) * (down ? 3.0f : 1.0f);
+        const Seeing what = seeing(e);
+        if (log) {
+            float drawn = 0, at = 0, below = 0;
+            for (int i = 0; i < answered; i++) {
+                if (answers[i].id == e) drawn = answers[i].drawn, at = answers[i].distance;
+                if (answers[i].id == (e | 1)) below = answers[i].drawn;
+            }
+            printf("[aim]   candidate %s %#lx: %.0f cm, %.1f degrees off, %sscore %.0f, %s (head joint %d, %.0f cm along the view, "
+                   "%.0f drawn there, %.0f below it)\n", dti_name(dti_of(e)).c_str(), (unsigned long)e, dist, angle * 57.2958f,
+                   down ? "lying, " : "", score, seeing_name(what), aim_of(e, skeleton_of(e)).first, at, drawn, below);
+        }
+        if (what != Seeing::Hidden && score < best_score) best_score = score, best = e, best_unsure = what == Seeing::Unknown;
         return true;
     });
+    if (unsure) *unsure = best && best_unsure;
     return best;
+}
+
+// Where to aim on it: its head, or under it when the head is behind something and that isn't.
+bool aim_point(uint64_t e, Vec& p) {
+    if (!head_of(e, p)) return false;
+    if (seeing(e) == Seeing::Chest) p.y -= kChestBelow;
+    return true;
 }
 
 // The view doesn't point exactly where the written angles say: the game adds its own bit, and it isn't a constant (the
@@ -509,23 +847,35 @@ bool view_angles(uint64_t cam, float& yaw, float& pitch, Vec* raw = nullptr) {
     return true;
 }
 
-// Steers the view onto (yaw, pitch): the correction updated from the view's error when the view has moved on since last
-// time (else the same frame's error would be added again), then the angles written.
+// Steers the view onto (yaw, pitch). The view ends a little off what is written (the game adds its own bit, and its
+// camera lags): each time the view has moved on (a new frame), what it is off the angles written last goes, in part,
+// into a correction added to what is written next. It was what the view was off the TARGET that went in: with a target
+// that moves, or a view that can't get there, that grew every frame up to its limit, and was kept for the next lock, so
+// the next snap landed 6 degrees off (beside the body, or on the legs: 14 of 41 locks in a session of 2026-11-29 began
+// with 1.5 degrees or more of it). Now it starts from nothing at each lock (steer_reset) and measures only what the
+// game does to what is written.
+float g_written_yaw = 0, g_written_pitch = 0;
+bool g_written = false;
+void steer_reset() {
+    g_corr_yaw = g_corr_pitch = 0;
+    g_written = false;
+}
 void steer(uint64_t cam, float yaw, float pitch) {
     static Vec last{};
     float vy, vp;
     Vec raw;
     if (view_angles(cam, vy, vp, &raw) && (raw.x != last.x || raw.y != last.y || raw.z != last.z)) {
         last = raw;
-        const float ey = wrap(yaw - vy), ep = pitch - vp;
-        if (std::fabs(ey) < 10.0f * kPiF / 180.0f && std::fabs(ep) < 10.0f * kPiF / 180.0f) {  // (else a camera cut)
-            g_corr_yaw = std::clamp(g_corr_yaw + kCorrectionGain * ey, -kMaxCorrection, kMaxCorrection);
-            g_corr_pitch = std::clamp(g_corr_pitch + kCorrectionGain * ep, -kMaxCorrection, kMaxCorrection);
+        const float by = wrap(vy - g_written_yaw), bp = vp - g_written_pitch;  // what the game made of the last ones
+        if (g_written && std::fabs(by) < 8.0f * kPiF / 180.0f && std::fabs(bp) < 8.0f * kPiF / 180.0f) {  // (else a camera cut)
+            g_corr_yaw = std::clamp(g_corr_yaw + kCorrectionGain * (-by - g_corr_yaw), -kMaxCorrection, kMaxCorrection);
+            g_corr_pitch = std::clamp(g_corr_pitch + kCorrectionGain * (-bp - g_corr_pitch), -kMaxCorrection, kMaxCorrection);
         }
     }
     float p = pitch + g_corr_pitch;
     p = p > 1.2f ? 1.2f : p < -1.2f ? -1.2f : p;
-    poke_float(cam + kYaw, wrap(yaw + g_corr_yaw));
+    g_written_yaw = wrap(yaw + g_corr_yaw), g_written_pitch = p, g_written = true;
+    poke_float(cam + kYaw, g_written_yaw);
     poke_float(cam + kPitch, p);
 }
 
@@ -547,6 +897,34 @@ void log_target(uint64_t e, const char* why) {
         printf(" %u:%.0f", k, w[1] - feet.y);
     }
     printf("\n");
+    // DEBUG (<data>/aim_dump, looked at on each lock): the whole skeleton of each class once, to find which joint is the
+    // head on enemies where joint 4 isn't (dogs, the big ones): every joint's 0xc0 bytes, and the unit's words around
+    // its hit points.
+    if (strcmp(why, "lock on") == 0) {
+        static std::vector<uint64_t> dumped;  // (the game's thread only)
+        const char* data = getenv("NIER_DATA");
+        const uint64_t vt = rd<uint64_t>(e);
+        const uint64_t which = vt ^ (uint64_t{count} << 48);  // (a class has more than one skeleton: each one once)
+        if (access((std::string(data ? data : ".") + "/aim_dump").c_str(), F_OK) == 0 &&
+            std::find(dumped.begin(), dumped.end(), which) == dumped.end()) {
+            dumped.push_back(which);
+            const std::string name = dti_name(dti_of(e));
+            uint8_t near_hp[0x40] = {};
+            peek(e + 0x1350, near_hp, sizeof near_hp);
+            printf("[aim] dump %s, %u joints, head joint %d, +0x1350:", name.c_str(), count, aim_of(e, skeleton_of(e)).first);
+            for (uint8_t b : near_hp) printf(" %02x", b);
+            printf("\n");
+            for (uint32_t k = 0; joints && k < count && k < 200; ++k) {
+                uint8_t j[0xc0];
+                if (!peek(joints + k * 0xc0, j, sizeof j)) break;
+                float w[4];
+                memcpy(w, j + 0x50, sizeof w);
+                printf("[aim] dump %s joint %u at %.0f %.0f %.0f:", name.c_str(), k, w[0] - feet.x, w[1] - feet.y, w[2] - feet.z);
+                for (size_t i = 0; i < sizeof j; ++i) printf("%s%02x", i % 4 ? "" : " ", j[i]);
+                printf("\n");
+            }
+        }
+    }
     fflush(stdout);
 }
 
@@ -577,6 +955,7 @@ float slow_factor(uint64_t cam, const Level& lv) {
         Vec d = head - pos;
         float dist = std::sqrt(dot(d, d));
         if (dist < 50.0f || dist > kMaxDistance || dot(d, f) / dist < near_cos) return true;
+        if (hidden(e)) return true;  // (behind something: the crosshair is on the wall, not on it)
         if (std::acos(std::fmin(1.0f, dot(d, f) / dist)) < std::atan(18.0f / dist)) {
             on_head = true;
             return false;
@@ -605,16 +984,23 @@ float slow_factor(uint64_t cam, const Level& lv) {
     return on_head ? lv.head_slow : slow;
 }
 
-// The aim's own thread: while ZL is held (re6_aim_sticks says so), every 8 ms, how much to slow the player's stick and
-// whether the followed enemy is still on the lines (gone after two walks without it: the lines may change under a
-// walk). These walks were on the game's thread, in its frame; asleep 15 ms at a time while nobody aims.
+// The aim's own thread. While the aim assist is on, what the camera can see (watch_sight), every 20 ms. While ZL is held (re6_aim_sticks says so), every 8 ms, how much to slow the player's stick and whether the
+// followed enemy is still on the lines (gone after two walks without it: the lines may change under a walk). These
+// walks were on the game's thread, in its frame; asleep 15 ms at a time while nobody aims.
 void aim_worker() {
     pthread_setname_np(pthread_self(), "Re6Aim");
     uint64_t followed = 0;
     int misses = 0;
+    int64_t next_sight = 0;
     for (;;) {
         const int lv = g_aim_level.load(std::memory_order_relaxed);
-        if (lv < 1 || lv > 3 || now_ns() - g_aim_seen.load(std::memory_order_relaxed) > 200'000'000) {
+        const int64_t t = now_ns();
+        const bool aiming = lv >= 1 && lv <= 3 && t - g_aim_seen.load(std::memory_order_relaxed) <= 200'000'000;
+        if (t >= next_sight) {
+            next_sight = t + 20'000'000;
+            watch_sight(level() ? screen_camera() : 0);
+        }
+        if (!aiming) {
             g_aim_slow.store(1.0f, std::memory_order_relaxed);
             followed = 0;
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -654,7 +1040,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     if (!g_main) return;
     static bool was_aiming = false, have_prev = false;
     static uint64_t target = 0;
-    static int64_t snap_until = 0, next = 0, next_log = 0;
+    static int64_t snap_until = 0, next = 0, next_log = 0, choose_until = 0, next_choice = 0;
     static float prev_yaw = 0, prev_pitch = 0, off_yaw = 0, off_pitch = 0, vel_yaw = 0, vel_pitch = 0;
     static int64_t prev_t = 0;
     const bool aiming = (buttons & (1ull << 8)) != 0;  // ZL
@@ -668,6 +1054,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     };
     if (!lv) {
         if (target) follow(0);
+        choose_until = 0;
         g_aim_level.store(0, std::memory_order_relaxed);
         return;
     }
@@ -678,19 +1065,36 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     g_aim_cam.store(cam, std::memory_order_relaxed);
     g_aim_seen.store(t, std::memory_order_relaxed);
     g_aim_level.store(lv, std::memory_order_relaxed);
-    static std::once_flag worker;
-    std::call_once(worker, [] { std::thread(aim_worker).detach(); });
     if (pressed) {
         g_aim_gone.store(0, std::memory_order_relaxed);
-        follow(pick_target(cam, L.cone_deg));
-        snap_until = t + kSnapNs;
-        have_prev = false;
-        off_yaw = off_pitch = vel_yaw = vel_pitch = 0;
-        next = 0;
-        if (target) {
-            log_target(target, "lock on");
-            printf("[aim] view correction %.2f / %.2f degrees (yaw / pitch)\n", g_corr_yaw * 57.2958f, g_corr_pitch * 57.2958f);
-            next_log = t + 1'000'000'000;
+        steer_reset();
+        if (target) follow(0);
+        choose_until = t + 100'000'000;
+        next_choice = 0;
+    }
+    // The choice, from the press: at once if the renderer has told of the one that would be picked; if not (it has just
+    // come into view), again every 8 ms for up to 100 ms, then with what there is. (The gun takes 300 ms to come up.)
+    if (choose_until && t >= next_choice) {
+        next_choice = t + 8'000'000;
+        bool unsure = false;
+        uint64_t pick = pick_target(cam, L.cone_deg, false, &unsure);
+        if (!unsure || t >= choose_until) {
+            const char* data = getenv("NIER_DATA");
+            if (access((std::string(data ? data : ".") + "/aim_dump").c_str(), F_OK) == 0) {  // DEBUG
+                printf("[aim] ZL down, strength %d, chosen %.0f ms after:\n", lv, (t - (choose_until - 100'000'000)) * 1e-6);
+                pick = pick_target(cam, L.cone_deg, true);
+                if (!pick) printf("[aim]   no target\n");
+            }
+            choose_until = 0;
+            follow(pick);
+            snap_until = t + kSnapNs;
+            have_prev = false;
+            off_yaw = off_pitch = vel_yaw = vel_pitch = 0;
+            next = 0;
+            if (target) {
+                log_target(target, "lock on");
+                next_log = t + 1'000'000'000;
+            }
         }
     }
     const float slow = g_aim_slow.load(std::memory_order_relaxed);  // (the worker's, at most 8 ms old)
@@ -701,7 +1105,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     next = t + 4'000'000;  // every 4 ms at most (the game reads the pad several times a frame)
     Vec pos, head;
     float yaw, pitch;
-    if (!still_there(target) || !peek(cam + 0x60, &pos, sizeof pos) || !head_of(target, head) ||
+    if (!still_there(target) || !peek(cam + 0x60, &pos, sizeof pos) || !aim_point(target, head) ||
         !angles_to(pos, head, yaw, pitch)) {
         printf("[aim] follow ends: the target is gone or dead\n");
         follow(0);
@@ -719,6 +1123,7 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     } else if (player_turns) {
         // The player adjusts: where they put the crosshair (the view itself), relative to the head, is kept from now on
         snap_until = 0;
+        g_written = false;  // (the view is the player's now: nothing to learn of what was written)
         float vy, vp;
         if (view_angles(cam, vy, vp)) off_yaw = wrap(vy - yaw), off_pitch = vp - pitch;
         if (std::sqrt(off_yaw * off_yaw + off_pitch * off_pitch) > L.break_deg * kPiF / 180.0f) {
@@ -766,6 +1171,7 @@ void start_re6_aim(const NnsdkHost& host) {
     static std::once_flag once;
     std::call_once(once, [] {
         std::thread(loop).detach();
+        std::thread(aim_worker).detach();
         const char* data = getenv("NIER_DATA");
         std::thread(test_loop, std::string(data ? data : ".") + "/aim_test").detach();
     });

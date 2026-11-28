@@ -54,6 +54,8 @@
 #include "nnsdk/nvn/present_image.h"
 #include "nnsdk/nvn/picture_filter.h"
 #include "nnsdk/nvn/vk_defer.h"
+#include "nnsdk/re6_sight.h"
+#include "nnsdk/nvn/sight_probe.h"
 #include "nnsdk/nvn/texture_region.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
@@ -1446,6 +1448,35 @@ private:
     double stamp_scale_ = 32.0;
     uint64_t stamp_mask_ = ~0ull, frame_start_ticks_ = 0;
     std::atomic<int64_t> frame_gpu_ns_{0};
+    // The scene of the frame being drawn, for re6_sight.h: the depth texture of the biggest pass with colour and depth,
+    // and the view-projection matrix its draws were given (RE6: the first 64 bytes of the vertex stage's uniform
+    // buffer 0, 432 bytes, the same in every draw of the scene). Looked for only while someone asks (scene_wanted_,
+    // once a frame). The depth is read (read_scene_depth, a compute dispatch in the frame's own commands) when the game
+    // goes to clear it: RE6 does once the scene is drawn, before it presents. A few probes, each busy until its submit
+    // has run on the GPU (sight_submit_).
+    ResourceRef<Texture> scene_depth_;
+    uint64_t scene_area_ = 0;
+    float scene_matrix_[16] = {};
+    bool scene_wanted_ = false, scene_ok_ = false, scene_read_ = false;
+    static constexpr int kSightProbes = 4;
+    SightProbe sight_probes_[kSightProbes];
+    uint64_t sight_submit_[kSightProbes] = {};
+    void note_scene_view();
+    void read_scene_depth();
+public:
+    void end_scene_view() {
+        scene_ok_ = scene_read_ = false;
+        scene_area_ = 0;
+        scene_depth_ = {};
+        scene_wanted_ = nnsdk::re6_sight_wanted();
+        const uint64_t done = completed_.load(std::memory_order_acquire);
+        for (int k = 0; k < kSightProbes; k++)
+            if (sight_submit_[k] && sight_submit_[k] <= done) {
+                sight_submit_[k] = 0;
+                sight_probes_[k].collect();
+            }
+    }
+private:
     // Guarda del FSR al presentar (blit): con el frame del juego por encima de kFsrOffNs de GPU en 3 frames seguidos se
     // escala con el blit lineal; el FSR vuelve tras 60 frames seguidos por debajo de kFsrOnNs.
     static constexpr int64_t kFsrOffNs = 28'500'000, kFsrOnNs = 25'000'000;
@@ -5985,9 +6016,59 @@ void Executor::clear_color(const cmd::ClearColor& c) {
     clear_attachment(c.index, a, st_.scissor_set ? intersect(st_.scissor, rp_area_) : rp_area_);
 }
 
+// The scene's depth at the points re6_sight.h's asker watches, before the clear that is coming: a dispatch of
+// sight_depth.comp into a probe's buffer, outside any pass. Once a frame.
+void Executor::read_scene_depth() {
+    scene_read_ = true;
+    Texture* d = scene_depth_.get();
+    const SightReader* reader = d && d->image && d->desc.samples <= 1 ? sight_reader() : nullptr;
+    if (!reader) return;
+    int slot = -1;
+    for (int k = 0; k < kSightProbes && slot < 0; k++)
+        if (!sight_submit_[k]) slot = k;
+    if (slot < 0) return;  // (the GPU is that far behind: next frame)
+    SightProbe& probe = sight_probes_[slot];
+    if (!probe.fill(*d, scene_matrix_)) return;
+    const VkImageView sampled = view(*d, {}, ViewUse::Sampled);
+    const VkDescriptorSet set = sampled ? descriptor_set(reader->set_layout) : VK_NULL_HANDLE;
+    if (!set) return;
+    if (in_render_pass_) {
+        split_why_ = "sight";
+        end_render_pass();
+        targets_changed_ = true;
+    }
+    const VkDescriptorImageInfo image{reader->sampler, sampled, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorBufferInfo range{probe.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    w[0].dstSet = w[1].dstSet = set;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo = &image;
+    w[1].dstBinding = 1;
+    w[1].descriptorCount = 1;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w[1].pBufferInfo = &range;
+    vkUpdateDescriptorSets(vk()->device, 2, w, 0, nullptr);
+    note_gpu_work();
+    // (what the passes wrote of the depth, and the pixels fill() just wrote for the shader)
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &before, 0, nullptr, 0, nullptr);
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, reader->pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, reader->layout, 0, 1, &set, 0, nullptr);
+    vkCmdDispatch(cmd_, reader->groups, 1, 1);
+    sync_memory(cmd_, {VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT},
+                {VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT});
+    sight_submit_[slot] = submitted_.load(std::memory_order_relaxed) + 1;  // the submit being recorded
+}
+
 void Executor::clear_depth_stencil(const cmd::ClearDepthStencil& c) {
     Texture* t = st_.rt.depth;
     if (!t) return;
+    if (scene_ok_ && !scene_read_ && c.depth_mask && t == scene_depth_.get()) read_scene_depth();
     const bool deferrable = opt_.clear_diferido && (!in_render_pass_ || targets_changed_);
     if (deferrable) {
         split_why_ = "borrado de otros targets";
@@ -7909,6 +7990,39 @@ Staging::Alloc Executor::graphics_c0(VkDeviceSize size, VkDeviceSize alignment) 
     return alloc;
 }
 
+void Executor::note_scene_view() {
+    const Texture* d = st_.rt.depth.get();
+    // DEBUG (<data>/sight_log): one frame in 120, each change of targets among the draws: which depth goes with what
+    if (frame_ % 120 == 0 && NVN_FLAG("sight_log")) {
+        static const Texture *last_d = nullptr, *last_c = nullptr;
+        static uint64_t last_frame = 0;
+        const Texture* c0 = st_.rt.count > 0 ? st_.rt.colors[0].get() : nullptr;
+        if (last_frame != frame_ || d != last_d || c0 != last_c) {
+            last_frame = frame_, last_d = d, last_c = c0;
+            const BufferRange& u0 = st_.bindings[static_cast<int>(Stage::Vertex)].uniforms[0];
+            NVN_LOG("sight: frame %llu draw %u: %d colours (first %p %dx%d), depth %p %dx%d format %d, vertex ubo0 %llu bytes\n",
+                    static_cast<unsigned long long>(frame_), frame_draw_, st_.rt.count, static_cast<const void*>(c0),
+                    c0 ? c0->desc.width : 0, c0 ? c0->desc.height : 0, static_cast<const void*>(d), d ? d->desc.width : 0,
+                    d ? d->desc.height : 0, d ? static_cast<int>(d->vk_format) : 0, static_cast<unsigned long long>(u0.size));
+        }
+    }
+    if (!d || st_.rt.count < 1 || !st_.rt.colors[0]) return;
+    const uint64_t area = uint64_t(d->desc.width) * static_cast<uint64_t>(d->desc.height);
+    if (scene_ok_ ? area <= scene_area_ : area < scene_area_) return;  // (this frame's is known, or this is a smaller one)
+    const BufferRange& u = st_.bindings[static_cast<int>(Stage::Vertex)].uniforms[0];
+    if (!u.address || u.size != 432) return;
+    float m[16];
+    memcpy(m, reinterpret_cast<const void*>(u.address), sizeof m);
+    // A view-projection: its w is the distance along the view (a unit direction), and its z goes with it
+    const float ww = m[3] * m[3] + m[7] * m[7] + m[11] * m[11], zw = m[2] * m[3] + m[6] * m[7] + m[10] * m[11];
+    const float zz = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+    if (!(ww > 0.96f && ww < 1.04f) || !(zz > 0.01f) || zw * zw < 0.98f * zz * ww) return;
+    scene_depth_ = st_.rt.depth;
+    scene_area_ = area;
+    memcpy(scene_matrix_, m, sizeof m);
+    scene_ok_ = true;
+}
+
 void Executor::draw(const cmd::Draw& in) {
     if (draw_frame_ != frame_) draw_frame_ = frame_, frame_draw_ = 0;
     else frame_draw_++;
@@ -7927,6 +8041,7 @@ void Executor::draw(const cmd::Draw& in) {
         return;
     }
     maybe_split();
+    if (scene_wanted_) note_scene_view();
     const VkContext& context = *vk();
     if (shadow_pass() && NVN_FLAG("no_shadows")) {
         if (!shadow_skip_logged_) {
@@ -12833,6 +12948,7 @@ void next_frame() {
     g_last_frame_run_ns.store(g_executor.frame_run_ns_, std::memory_order_relaxed);
     g_executor.frame_run_ns_ = 0;
     g_executor.frame_++;
+    g_executor.end_scene_view();
     g_executor.profile_frame();
     g_executor.live_diagnosis();
 }

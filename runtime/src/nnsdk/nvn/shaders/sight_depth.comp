@@ -1,0 +1,14 @@
+#version 450
+// re6_sight.h (sight_probe.cpp): the scene's depth at the pixels asked for, into a buffer the CPU reads. Sampled, as the
+// game's own shaders read it: copying the depth to a buffer (vkCmdCopyImageToBuffer) came back as 1.0 everywhere with
+// Turnip on a D24S8 depth buffer.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform sampler2D depth;
+layout(std430, set = 0, binding = 1) buffer Points {
+    ivec4 at[128];
+    float value[128];
+} points;
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k < 128u) points.value[k] = texelFetch(depth, points.at[k].xy, 0).r;
+}
