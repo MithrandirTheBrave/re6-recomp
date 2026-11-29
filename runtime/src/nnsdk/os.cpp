@@ -594,6 +594,12 @@ const CpuMasks& cpu_masks() {
 
 bool affinity_off() { return NVN_FLAG("no_affinity"); }
 
+// executor_only: NvnSubmit is kept on the two fastest cores only while it needs them (executor_load, once a frame),
+// and <data>/pin_always keeps it there as before. Kept there for good, a light scene pays for cores it doesn't need:
+// nx2android measured an AYN Odin 3 (the same chip) with its replay thread pinned like this, two prime cores at 90 C
+// with the GPU idle.
+std::atomic<bool> g_prime_needed{true};
+
 struct CriticalThread {
     pid_t tid;
     char name[16];
@@ -603,7 +609,7 @@ struct CriticalThread {
 const cpu_set_t& mask_for(const CriticalThread& t, const CpuMasks& m, bool off) {
     if (off) return m.all;
     if (m.usable) return m.big;
-    return m.executor_only && strcmp(t.name, "NvnSubmit") == 0 ? m.big : m.all;
+    return m.executor_only && strcmp(t.name, "NvnSubmit") == 0 && g_prime_needed.load(std::memory_order_relaxed) ? m.big : m.all;
 }
 std::mutex g_critical_m;
 std::vector<CriticalThread> g_critical;
@@ -1462,10 +1468,55 @@ void apply_affinity_debug() {
     fflush(stdout);
 }
 
+uint64_t last_frame_run_ns();  // (nvn/commands.h)
+int64_t frame_period_ns();
+
+// executor_only, once a frame from the presenting thread: does NvnSubmit need the two fastest cores? Yes while the
+// executor's time a frame is a good part of the frame's period, by its mean (over ~16 frames) or by its worst frame of
+// the last second or two; no once both have stayed low for a while. The limits leave room for the 1.6 times longer
+// the same work takes off those cores (12.5 ms against 7.9 ms, a Legion Y700 walking in a busy place): given back at a
+// quarter of the period, it is at 40 % of it there, under the 45 % that takes them again. A scene at the edge would
+// still swing, so taking them again within 30 s of giving them back doubles the wait (20 s, up to 320 s).
+// True when the answer changed (the masks are then put at once).
+bool executor_load(int64_t now) {
+    static double mean = 0;
+    static uint64_t worst = 0, worst_before = 0;
+    static int64_t window = 0, low_since = 0, given_back = 0, hold = 20'000'000'000;
+    if (NVN_FLAG("pin_always")) return !g_prime_needed.exchange(true, std::memory_order_relaxed);
+    const uint64_t run = last_frame_run_ns();
+    const double period = static_cast<double>(std::max<int64_t>(frame_period_ns(), 1));
+    mean += (static_cast<double>(run) - mean) / 16.0;
+    worst = std::max(worst, run);
+    if (now - window > 1'000'000'000) window = now, worst_before = worst, worst = 0;
+    const double high = static_cast<double>(std::max(worst, worst_before));
+    const bool needed = g_prime_needed.load(std::memory_order_relaxed);
+    if (!needed) {
+        if (mean <= 0.45 * period && high <= 0.70 * period) return false;
+        if (now - given_back < 30'000'000'000) hold = std::min<int64_t>(hold * 2, 320'000'000'000);
+        g_prime_needed.store(true, std::memory_order_relaxed);
+        low_since = 0;
+        printf("[nnsdk] afinidad: the executor takes %.1f ms of a %.1f ms frame (worst %.1f): NvnSubmit on the fastest cores\n",
+               mean / 1e6, period / 1e6, high / 1e6);
+        return true;
+    }
+    if (mean >= 0.25 * period || high >= 0.45 * period) {
+        low_since = 0;
+        return false;
+    }
+    if (!low_since) low_since = now;
+    if (now - low_since < hold) return false;
+    g_prime_needed.store(false, std::memory_order_relaxed);
+    given_back = now;
+    printf("[nnsdk] afinidad: the executor takes %.1f ms of a %.1f ms frame (worst %.1f): NvnSubmit on every core again "
+           "(for at least %lld s low the next time)\n", mean / 1e6, period / 1e6, high / 1e6, static_cast<long long>(hold / 1'000'000'000));
+    return true;
+}
+
 void refresh_critical_threads() {
     static std::atomic<int64_t> next{0};
     const int64_t now = now_ns();
-    if (now < next.load(std::memory_order_relaxed)) return;
+    const bool changed = cpu_masks().executor_only && executor_load(now);
+    if (!changed && now < next.load(std::memory_order_relaxed)) return;
     next.store(now + 1'000'000'000, std::memory_order_relaxed);
     apply_affinity_debug();
     const CpuMasks& m = cpu_masks();
@@ -1473,7 +1524,7 @@ void refresh_critical_threads() {
     const bool off = affinity_off();
     static bool applied_off = false;  // con g_critical_m
     std::lock_guard lock(g_critical_m);
-    const bool flag_changed = off != applied_off;  // entonces no es que se haya perdido
+    const bool flag_changed = off != applied_off || changed;  // entonces no es que se haya perdido
     applied_off = off;
     std::erase_if(g_critical, [&](const CriticalThread& t) { return !apply_mask(t, mask_for(t, m, off), !flag_changed); });
     release_inherited_masks(m);
