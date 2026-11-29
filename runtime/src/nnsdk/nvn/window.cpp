@@ -535,6 +535,7 @@ void log_pace(const nvn::Window& w) {
     nvn::DropStats& d = nvn::g_drop_stats;
     auto take = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
     const uint64_t gpu_sum = take(d.gpu_sum_ns), gpu_max = take(d.gpu_max_ns), gpu_frames = take(d.gpu_frames);
+    const uint64_t gpu_busy = take(d.gpu_busy_ns);
     const uint64_t run = take(d.run_ns), run_max = take(d.run_max_ns), wait = take(d.wait_ns);
     const uint64_t live = take(d.pipelines_live), live_ns = take(d.pipelines_live_ns);
     const uint64_t async = take(d.pipelines_async), skipped = take(d.draws_skipped);
@@ -554,12 +555,13 @@ void log_pace(const nvn::Window& w) {
         last_line = now;
         NVN_LOG("ritmo: %.1f fps, %llu frames de más de 40 ms (el peor %.0f ms), intervalo %d, resolución x%.3f (%llu cambios); "
                 "GPU del juego %.1f ms (peor "
-                "%.1f); ejecutor %.1f ms/frame (peor %.1f, %.1f esperando a la GPU); pipelines en NvnSubmit %llu (%.0f ms), "
+                "%.1f), GPU working %.1f ms/frame; ejecutor %.1f ms/frame (peor %.1f, %.1f esperando a la GPU); pipelines en NvnSubmit %llu (%.0f ms), "
                 "en segundo plano %llu (%.1f ms esperando pipelines), %llu draws omitidos por traducción, registradas %llu (%.0f ms); traducciones en NvnSubmit %llu (%.0f ms), precargadas %llu "
                 "(%.0f ms)\n",
                 frames / secs, static_cast<unsigned long long>(slow), worst_ns / 1e6, w.present_interval, kRates[g_dynres.level],
                 static_cast<unsigned long long>(std::exchange(g_dynres.changes, 0)),
-                gpu_frames ? gpu_sum / 1e6 / gpu_frames : 0.0, gpu_max / 1e6, run / 1e6 / std::max<uint64_t>(frames, 1),
+                gpu_frames ? gpu_sum / 1e6 / gpu_frames : 0.0, gpu_max / 1e6, gpu_busy / 1e6 / std::max<uint64_t>(frames, 1),
+                run / 1e6 / std::max<uint64_t>(frames, 1),
                 run_max / 1e6, wait / 1e6 / std::max<uint64_t>(frames, 1), static_cast<unsigned long long>(live), live_ns / 1e6,
                 static_cast<unsigned long long>(async), pipeline_wait / 1e6, static_cast<unsigned long long>(skipped),
                 static_cast<unsigned long long>(known), known_ns / 1e6, static_cast<unsigned long long>(translated), translated_ns / 1e6, static_cast<unsigned long long>(prefetched),

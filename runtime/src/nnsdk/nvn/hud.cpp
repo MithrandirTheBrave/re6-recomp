@@ -559,7 +559,17 @@ private:
         }
         cpu_ticks_ = ticks;
         sampled_at_ = now;
-        if (!NVN_FLAG("no_hud_gpu")) gpu_ = gpu_busy();
+        if (!NVN_FLAG("no_hud_gpu")) {
+            gpu_ = gpu_busy();
+            // Our own figure where the phone gives none, or gives zero for good (a Legion Y700's gpubusy reads "0 0"):
+            // the GPU's time on the game's command buffers over the time that passed
+            const uint64_t work = gpu_work_ns();
+            if (gpu_ > 0) gpu_file_works_ = true;
+            if (!gpu_file_works_ && gpu_seen_at_ && now > gpu_seen_at_ && work >= gpu_work_seen_)
+                gpu_ = static_cast<int>(std::min<uint64_t>(100, (work - gpu_work_seen_) * 100 / static_cast<uint64_t>(now - gpu_seen_at_)));
+            gpu_work_seen_ = work;
+            gpu_seen_at_ = now;
+        }
         if (read_file("/proc/self/statm", buf, sizeof buf)) {
             unsigned long size = 0, resident = 0;
             if (sscanf(buf, "%lu %lu", &size, &resident) == 2)
@@ -714,6 +724,9 @@ private:
     bool failed_ = false;
     bool hidden_ = true, flag_ = true, flag_seen_ = false;  // the counter off; what fps_on said last (inverted)
     bool panel_open_ = false, touch_seen_ = false, gesture_seen_ = false;
+    uint64_t gpu_work_seen_ = 0;   // gpu_work_ns at the last sample
+    int64_t gpu_seen_at_ = 0;
+    bool gpu_file_works_ = false;  // the phone's own GPU load has been above zero
     int panel_degrees_ = 0;  // how the panel's bitmap was turned when it was drawn (present_rotate)
     std::vector<uint32_t> panel_canvas_;
     bool panel_dirty_ = true, panel_drawn_hidden_ = false;  // hay que redibujarlo; el estado con el que se dibujó

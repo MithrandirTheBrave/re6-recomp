@@ -174,6 +174,12 @@ struct Texture {
     // y otra vez (vídeo: saltaría en cada página de cada frame; la huella muestreada ya lo ve).
     bool no_watch = false;
     uint8_t watch_rewrites = 0;  // cambios seguidos con más de media textura escrita
+    // A watched texture the game rewrites all the time (RE6: four 1024x64 RGBA32F tables, one of them every frame, part
+    // of it each time). write_changes: the times in a row its written pages held new bytes; from kRewrittenAlways on,
+    // written pages are taken for changed without hashing the level, and levels_written tells upload which levels
+    // (a bit each, the first 64) not to compare again.
+    uint8_t write_changes = 0;
+    uint64_t levels_written = 0;
     std::vector<uint64_t> watch_keys;
     uint64_t watch_submit = ~uint64_t{0};
     uint64_t view_memo_serial = 0;
@@ -388,6 +394,9 @@ std::string describe_memory(const void* p, size_t size);
 // cero): GPU del frame del juego, el ejecutor por frame, pipelines y traducciones en NvnSubmit y en segundo plano.
 struct DropStats {
     std::atomic<uint64_t> gpu_sum_ns{0}, gpu_max_ns{0}, gpu_frames{0};
+    // The GPU's own time on the executor's command buffers (each one's first to last timestamp, added up): what it
+    // worked, without the waits between submissions that the game's frame span above includes
+    std::atomic<uint64_t> gpu_busy_ns{0};
     std::atomic<uint64_t> run_ns{0}, run_max_ns{0}, wait_ns{0};  // run_max: el peor frame (suma de sus envíos)
     std::atomic<uint64_t> pipelines_live{0}, pipelines_live_ns{0};   // creadas en NvnSubmit con el frame parado
     std::atomic<uint64_t> pipelines_async{0}, draws_skipped{0};     // mandadas al hilo y draws sin dibujar esperándolas

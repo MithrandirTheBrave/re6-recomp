@@ -1035,6 +1035,7 @@ struct Layout {
 };
 
 std::atomic<uint64_t> g_game_gpu_serial{0};   // sube con cada frame_gpu_ns_ (game_gpu_frame)
+std::atomic<uint64_t> g_gpu_work_ns{0};  // (gpu_work_ns)
 std::atomic<uint64_t> g_last_frame_run_ns{0};  // el ejecutor del último frame presentado (last_frame_run_ns)
 std::atomic<int> g_trace_request{0};          // request_trace: 1 ligera, 2 con los render targets
 
@@ -1442,6 +1443,8 @@ private:
             bool end;       // el del final del frame (16 bytes detrás del del comienzo)
         };
         std::vector<Stamp> stamps;
+        // The last two queries are ours: where the GPU began this command buffer and where it ended it (work_stamps)
+        bool work_stamps = false;
     };
     static constexpr uint32_t kStampsPerSlot = 64;
     // Tiempos de GPU para la resolución dinámica del juego (ver ReportCounter): un tick de la GPU en ticks de 614,4 MHz
@@ -1508,6 +1511,7 @@ private:
     int scene_vp_w_ = 0, scene_vp_h_ = 0;  // perfil: el viewport de la escena más grande desde el último
     int scene_vp_min_w_ = 1 << 30;         // ...y el ancho más pequeño
     void write_stamps(InFlight& f);
+    void note_gpu_time(InFlight& f);
     // DEPURACIÓN: perfil de GPU por pase (<datos>/profile_gpu, se borra solo): un timestamp antes de cada render pass y
     // de cada dispatch de un frame, y el log con lo que tardó cada grupo de pases.
     static constexpr uint32_t kProfMarks = 1024;
@@ -1646,6 +1650,8 @@ private:
             if (f.pending && f.submit <= submit && !f.stamps.empty()) done[n++] = &f;
         std::sort(done, done + n, [](const InFlight* a, const InFlight* b) { return a->submit < b->submit; });
         for (int k = 0; k < n; k++) write_stamps(*done[k]);
+        for (InFlight& f : inflight_)
+            if (f.pending && f.submit <= submit && f.work_stamps) note_gpu_time(f);
         uint64_t c = completed_.load(std::memory_order_relaxed);
         while (c < submit && !completed_.compare_exchange_weak(c, submit, std::memory_order_acq_rel)) {
         }
@@ -1980,6 +1986,72 @@ private:
         uint64_t keys_epoch_ = 0;
     };
     SetTable sets_cache_;
+    // Repeated draws. RE6 draws part of its second geometry pass twice with nothing changed between the two: the same
+    // shaders, state, buffers and textures, into the same targets, with a depth test that an equal depth passes and no
+    // blending, so the second draw writes what is already there (a frame facing the Mercenaries' billboards on a Legion
+    // Y700, 2026-11-29: 782 of 4292 draws, 350,000 indices). With <data>/skip_repeats such a draw is not translated:
+    // a draw whose key (repeat_key_of: all the state a draw depends on, and what its shaders read of the bindings) is
+    // that of one already drawn in this render pass. The keys of a pass are forgotten when it begins, at a clear, and
+    // at any draw that could change a pixel without taking its depth (blending, or no depth write): after one of
+    // those the second draw would no longer be idle. Off by default.
+    // <data>/dup_count: nothing skipped; counted, and checked against what Vulkan would get (dup_seen_).
+    struct RepeatSet {
+        static constexpr size_t kSize = 8192;
+        uint64_t keys[kSize];
+        uint32_t stamp[kSize] = {};
+        uint32_t now = 1;
+        size_t count = 0;
+        void clear() {
+            if (!count) return;
+            count = 0;
+            if (!++now) memset(stamp, 0, sizeof stamp), now = 1;
+        }
+        bool has(uint64_t k) const {
+            for (size_t i = k & (kSize - 1), n = 0; n < 32; i = (i + 1) & (kSize - 1), n++) {
+                if (stamp[i] != now) return false;
+                if (keys[i] == k) return true;
+            }
+            return false;
+        }
+        void add(uint64_t k) {
+            if (count >= kSize / 2) return;
+            for (size_t i = k & (kSize - 1), n = 0; n < 32; i = (i + 1) & (kSize - 1), n++) {
+                if (stamp[i] != now) {
+                    stamp[i] = now, keys[i] = k, count++;
+                    return;
+                }
+                if (keys[i] == k) return;
+            }
+        }
+    };
+    RepeatSet repeat_seen_;
+    bool skip_repeats_ = false;
+    bool early_repeat_ = false;  // the draw in course has the key of an earlier one (dup_count: is it so for Vulkan?)
+    uint64_t repeat_early_ = 0, repeat_skipped_ = 0, repeat_mismatch_ = 0;
+    // Each stage's texture and sampler bindings as one number: every slot's hash, XORed, kept up to date as they are
+    // bound, but only while one of the two switches is on (repeats_on_; made anew when one comes on)
+    uint64_t texture_binds_[kStages] = {};
+    bool repeats_on_ = false;
+    void hash_texture_binds() {
+        for (int s = 0; s < kStages; s++) {
+            const StageBindings& b = st_.bindings[s];
+            uint64_t h = 0;
+            for (uint64_t k = 0; k < static_cast<uint64_t>(kMaxTextures); k++)
+                h ^= bind_hash(1, k, b.combined_textures[k]) ^ bind_hash(2, k, b.textures[k]) ^ bind_hash(3, k, b.combined[k]) ^
+                     bind_hash(4, k, b.samplers[k]);
+            texture_binds_[s] = h;
+        }
+    }
+    static uint64_t bind_hash(uint64_t kind, uint64_t slot, uint64_t value) {
+        uint64_t h = (kind << 56 | slot << 48) ^ value * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 32;
+        h *= 0xD6E8FEB86659FD93ull;
+        return h ^ h >> 29;
+    }
+    uint64_t repeat_key_of(const cmd::Draw& d) const;
+    bool dup_count_ = false;
+    std::unordered_set<uint64_t> dup_seen_;
+    uint64_t dup_total_ = 0, dup_draws_ = 0, dup_idle_ = 0, dup_indices_ = 0;
     bool cache_sets_ = true;   // interruptor no_set_cache (read_flags)
     bool templates_ = false;   // interruptor plantillas (read_flags; apagado por defecto)
     bool skip_set1_ = true;    // interruptor no_skip_set1 (read_flags)
@@ -2860,6 +2932,7 @@ void Executor::begin() {
     vkBeginCommandBuffer(cmd_, &bi);
     vk_defer::start(cmd_);  // the driver's recording on its own thread (vk_defer.h)
     recording_ = true;
+    if (frame_ == trace_frame_) NVN_LOG("F command buffer begins\n");
     // Copias de lectura de lo que escribió el envío anterior, al empezar este (al final de cada command buffer
     // coincidían con pérdidas de la GPU). Se entregan cuando termine este envío.
     if (readback_pending_) {
@@ -2874,6 +2947,8 @@ void Executor::begin() {
     }
     f.stamps.clear();  // ya escritos (wait_slot) o de un envío que no se mandó
     if (f.queries) vkCmdResetQueryPool(cmd_, f.queries, 0, kStampsPerSlot);
+    f.work_stamps = f.queries && gpu_stamps_;
+    if (f.work_stamps) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f.queries, kStampsPerSlot - 2);
     // Lo de este envío va después de todo lo anterior (subidas que pisan texturas que otro envío aún
     // lee, render targets que se muestrean…): antes lo garantizaba esperar a la GPU en cada envío.
     VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -2899,6 +2974,8 @@ void Executor::finish(bool wait) {
     end_render_pass();
     flush_clears(nullptr);  // borrados diferidos: presentar (otro command buffer) o la CPU pueden leer la textura
     readback_pending_ = NVN_FLAG("use_return") || any_cpu_reads_;  // las copias de lectura de este envío, al principio del siguiente
+    if (inflight_[cur_].work_stamps)
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, inflight_[cur_].queries, kStampsPerSlot - 1);
     vk_defer::finish();  // every queued call made before the command buffer ends
     vkEndCommandBuffer(cmd_);
     InFlight& f = inflight_[cur_];
@@ -3347,6 +3424,21 @@ int64_t Executor::reserve_margin_ns() {
     return reserve_margin_;
 }
 
+// f's submission finished (with fence_mutex_): the GPU's time on it, from its first and last timestamps
+void Executor::note_gpu_time(InFlight& f) {
+    f.work_stamps = false;
+    uint64_t ticks[2];
+    if (vkGetQueryPoolResults(vk()->device, f.queries, kStampsPerSlot - 2, 2, sizeof ticks, ticks, sizeof ticks[0],
+                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    const uint64_t a = ticks[0] & stamp_mask_, b = ticks[1] & stamp_mask_;
+    if (b <= a) return;
+    const auto ns = static_cast<uint64_t>((b - a) * vk()->props.limits.timestampPeriod);
+    if (ns > 1'000'000'000) return;  // (a counter that wrapped, or nonsense)
+    g_drop_stats.gpu_busy_ns.fetch_add(ns, std::memory_order_relaxed);
+    g_gpu_work_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+
 // El envío de f terminó (con fence_mutex_): copia sus timestamps de la GPU a los informes del juego.
 void Executor::write_stamps(InFlight& f) {
     const uint32_t n = static_cast<uint32_t>(f.stamps.size());
@@ -3792,6 +3884,13 @@ void Executor::read_flags() {
     fixed_samplers_ = !NVN_FLAG("no_fixed_sampler");
     image_base_120_ = !NVN_FLAG("image_base_128");
     cache_sets_ = !NVN_FLAG("no_set_cache");
+    dup_count_ = NVN_FLAG("dup_count");
+    skip_repeats_ = NVN_FLAG("skip_repeats");
+    if ((dup_count_ || skip_repeats_) && !repeats_on_) {
+        hash_texture_binds();
+        repeat_seen_.clear();
+    }
+    repeats_on_ = dup_count_ || skip_repeats_;
     templates_ = NVN_FLAG("templates");
     skip_set1_ = !NVN_FLAG("no_skip_set1");
     memo_layout_ = !NVN_FLAG("no_layout_memo");
@@ -3904,15 +4003,25 @@ void Executor::apply(const Command& c) {
                 }
             } else if constexpr (std::is_same_v<T, cmd::BindTexture>) {
                 StageBindings& b = st_.bindings[static_cast<int>(from_nvn_stage(v.stage))];
+                uint64_t& th = texture_binds_[static_cast<int>(from_nvn_stage(v.stage))];
                 if (v.index >= kMaxTextures) {
                 } else if (v.combined && separate_tables_) {
+                    if (repeats_on_) th ^= bind_hash(1, v.index, b.combined_textures[v.index]) ^ bind_hash(1, v.index, v.handle);
                     b.combined_textures[v.index] = v.handle;  // la tabla baja de c2 (StageBindings::combined_textures)
                 } else {
+                    if (repeats_on_)
+                        th ^= bind_hash(2, v.index, b.textures[v.index]) ^ bind_hash(2, v.index, v.handle) ^
+                              bind_hash(3, v.index, b.combined[v.index]) ^ bind_hash(3, v.index, v.combined);
                     b.textures[v.index] = v.handle, b.combined[v.index] = v.combined;
                 }
             } else if constexpr (std::is_same_v<T, cmd::BindSampler>) {
                 StageBindings& b = st_.bindings[static_cast<int>(from_nvn_stage(v.stage))];
-                if (v.index < kMaxTextures) b.samplers[v.index] = v.handle;
+                if (v.index < kMaxTextures) {
+                    if (repeats_on_)
+                        texture_binds_[static_cast<int>(from_nvn_stage(v.stage))] ^=
+                            bind_hash(4, v.index, b.samplers[v.index]) ^ bind_hash(4, v.index, v.handle);
+                    b.samplers[v.index] = v.handle;
+                }
             } else if constexpr (std::is_same_v<T, BlendState>) {
                 st_.blend[v.target & 7] = v;
             } else if constexpr (std::is_same_v<T, ColorState>) {
@@ -4112,7 +4221,7 @@ void Executor::apply(const Command& c) {
                 // resolución deje sitio a los dos (ver write_stamps).
                 InFlight& slot = inflight_[cur_];
                 if (v.type == kCounterTimestamp && gpu_stamps_ && slot.queries && recording_ &&
-                    slot.stamps.size() < kStampsPerSlot) {
+                    slot.stamps.size() < kStampsPerSlot - 2) {
                     const uint32_t q = static_cast<uint32_t>(slot.stamps.size());
                     vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.queries, q);
                     const bool end = last_stamp_addr_ && v.address == last_stamp_addr_ + 16;
@@ -4810,6 +4919,18 @@ void Executor::upload(Texture& t) {
     LoadTimer timer(*this, kLdUpload, t.layout.total_size());
     if (std::find(frame_uploads_.begin(), frame_uploads_.end(), &t) == frame_uploads_.end()) frame_uploads_.push_back(&t);
     if (!t.uploaded) prof_texture_bytes_ += t.layout.total_size();  // DEPURACIÓN: memoria de texturas subidas
+    // DEBUG (<data>/upload_log, live): each texture uploaded again, a few a second (which one does the game rewrite
+    // every frame, and is it under watch?)
+    if (t.uploaded && NVN_FLAG("upload_log")) {
+        static uint64_t second = 0;
+        static int logged = 0;
+        if (const uint64_t now = frame_ / 90; now != second) second = now, logged = 0;
+        if (logged++ < 6)
+            NVN_LOG("upload again: texture %llu, %dx%dx%d format 0x%x levels %d, %zu KB, %s, storage %p, frame %llu\n",
+                    static_cast<unsigned long long>(t.serial), t.desc.width, t.desc.height, t.desc.depth, t.desc.format,
+                    t.desc.levels, t.layout.total_size() >> 10, t.watched ? "watched" : "by its hash", static_cast<const void*>(t.storage),
+                    static_cast<unsigned long long>(frame_));
+    }
     // Vigilancia (ver watch_candidate), antes de leer la memoria: lo que la CPU escriba desde aquí salta y lo ve la próxima
     // revisión. Empezar a vigilar da todas las páginas por escritas: se sube entera una vez.
     if (watch_textures_ && !t.watched && watch_candidate(t, t.level_hash_image == t.image && !t.level_full_hash.empty()) &&
@@ -4863,7 +4984,8 @@ void Executor::upload(Texture& t) {
                 // A fully remapped slot must upload even if its guest bytes match the digest before a GPU write.
                 const bool comparable = partial &&
                     (t.level_owners.empty() || t.level_owners[index] != Texture::LevelOwner::Remapped);
-                if (comparable && full_hash(src, lv.size) == t.level_full_hash[index]) continue;
+                const bool written = index < 64 && (t.levels_written >> index & 1);  // (collect_texture_writes: changed)
+                if (comparable && !written && full_hash(src, lv.size) == t.level_full_hash[index]) continue;
                 // The streamer can write while deswizzle workers are running. Record the digest of the
                 // exact bytes they consume, including changes outside the fast page samples.
                 static thread_local std::vector<uint8_t> level_bytes;
@@ -4987,7 +5109,10 @@ void Executor::upload(Texture& t) {
     t.uploaded = true;
     ++t.content_version;
     if (!t.next_full_check) t.next_full_check = frame_ + 1 + t.serial % 120;
+    t.levels_written = 0;
 }
+
+constexpr uint8_t kRewrittenAlways = 8;  // (Texture::write_changes)
 
 bool Executor::collect_texture_writes(Texture& t) {
     t.watch_submit = submit_index_;
@@ -4999,6 +5124,7 @@ bool Executor::collect_texture_writes(Texture& t) {
     const size_t slots = size_t{layers} * levels;
     if (t.level_full_hash.size() != slots) t.level_full_hash.assign(slots, 0);
     bool any = false;
+    const bool always = t.write_changes >= kRewrittenAlways && t.uploaded && !NVN_FLAG("no_rewritten_always");
     for (uint32_t layer = 0; layer < layers; layer++)
         for (uint32_t level = 0; level < levels; level++) {
             const size_t begin = size_t{layer} * L.layer_size + L.levels[level].offset, end = begin + L.levels[level].size;
@@ -5006,6 +5132,12 @@ bool Executor::collect_texture_writes(Texture& t) {
             for (auto [at, len] : runs) hit = hit || (at < end && begin < at + len);
             const size_t index = size_t{layer} * levels + level;
             if (!hit || t.owns_level(index)) continue;
+            // Written every time it was looked at, and new each time: taken for changed (upload hashes what it sends)
+            if (always && index < 64) {
+                t.levels_written |= uint64_t{1} << index;
+                any = true;
+                continue;
+            }
             // Páginas escritas: ¿cambió de verdad? (con lo mismo, o vistas siempre por escritas porque un pool virtual las ve
             // en otra dirección, no se sube ni se corta el pase.) Se cierran antes de leer: lo de después, a la próxima.
             const uint64_t full = full_hash(t.storage + begin, L.levels[level].size);
@@ -5013,6 +5145,7 @@ bool Executor::collect_texture_writes(Texture& t) {
             if (full == t.level_full_hash[index]) continue;
             any = true;
         }
+    if (!always) t.write_changes = any ? static_cast<uint8_t>(std::min(t.write_changes + 1, 255)) : 0;
     // Cambiada entera las 8 últimas veces que cambió (vídeo, algo que la CPU rehace cada frame): fuera de la vigilancia,
     // que saltaría en cada página de cada frame; la huella muestreada ya ve esos cambios. Lo de ahora sí se sube. Un cambio
     // pequeño (un glifo) vuelve a contar desde cero; páginas dadas por escritas sin cambiar (alias) no cuentan.
@@ -5083,6 +5216,11 @@ bool Executor::cpu_texture_changed(Texture& t) {
     // Unchanged for 4 s (240 frames): looked at every 4th frame only (RE6 hashes ~300 unwatched static textures a frame).
     // A CPU write to one shows up to 3 frames late. <datos>/no_lazy_textures: every frame, as before.
     if (lazy_textures_ && t.content_hash && frame_ - t.changed_frame > 240 && frame_ - t.checked_frame < 4) return false;
+    // With fast textures, one unchanged for 2000 frames (22 s at 90 fps): every 16th frame (a write to it shows up to
+    // 15 frames late). The ~70 a frame that were still hashed in RE6's streets were 3.7 % of the executor's thread.
+    if (lazy_textures_ && t.content_hash && frame_ - t.changed_frame > 2000 && frame_ - t.checked_frame < 16 &&
+        NVN_FLAG("fast_textures") && !NVN_FLAG("fast_keep_checks"))
+        return false;
     t.checked_frame = frame_;
     if (frame_ <= t.full_check_until || frame_ >= t.next_full_check) {
         t.next_full_check = frame_ + 120;
@@ -5726,6 +5864,8 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
                 vkCmdClearAttachments(cmd_, 1, &a, 1, &r);
             }
     prof_render_passes_++;
+    if (dup_count_) dup_seen_.clear();
+    repeat_seen_.clear();
     in_render_pass_ = true;
     rp_ = rp;
     rp_extent_ = {width, height};
@@ -5986,6 +6126,7 @@ void Executor::clear_attachment(int slot, const VkClearAttachment& clear, const 
 }
 
 void Executor::clear_color(const cmd::ClearColor& c) {
+    repeat_seen_.clear();
     if (c.index < 0 || c.index >= st_.rt.count) return;
     if (frame_ == trace_frame_)
         NVN_LOG("F clear rt%d (%p) %.3f %.3f %.3f %.3f mask 0x%x\n", c.index,
@@ -6067,6 +6208,7 @@ void Executor::read_scene_depth() {
 }
 
 void Executor::clear_depth_stencil(const cmd::ClearDepthStencil& c) {
+    repeat_seen_.clear();
     Texture* t = st_.rt.depth;
     if (!t) return;
     if (scene_ok_ && !scene_read_ && c.depth_mask && t == scene_depth_.get()) read_scene_depth();
@@ -7856,6 +7998,12 @@ void Executor::trace_draw(const cmd::Draw& d) {
             int(ds.stencil_test), st_.polygon.cull_face, st_.polygon.front_face, st_.polygon.polygon_mode,
             st_.attribs.size(), st_.streams.size(), int(st_.primitive_restart), st_.restart_index,
             int(st_.multisample.samples), int(st_.multisample.alpha_to_coverage), int(st_.color.alpha_test), st_.alpha_ref);
+    // (what the line above leaves out: two draws alike in everything it shows can still differ here)
+    NVN_LOG("F   stencil front f%d %d/%d/%d back f%d %d/%d/%d ref %u/%u write 0x%x/0x%x compare 0x%x/0x%x | bias %g/%g/%g en 0x%x\n",
+            int(ds.front_func), int(ds.front_fail), int(ds.front_zfail), int(ds.front_zpass), int(ds.back_func), int(ds.back_fail),
+            int(ds.back_zfail), int(ds.back_zpass), st_.stencil_ref[0], st_.stencil_ref[1], st_.stencil_mask[0], st_.stencil_mask[1],
+            st_.stencil_value_mask[0], st_.stencil_value_mask[1], st_.depth_bias[0], st_.depth_bias[1], st_.depth_bias[2],
+            st_.polygon.offset_enables);
     for (size_t k = 0; k < st_.attribs.size(); k++)
         NVN_LOG("F   attrib %zu: formato 0x%x stream %d offset %d\n", k, st_.attribs[k].format, st_.attribs[k].stream,
                 st_.attribs[k].offset);
@@ -8024,6 +8172,84 @@ void Executor::note_scene_view() {
     scene_ok_ = true;
 }
 
+// 0: not a draw that is ever skipped (see repeat_seen_). Else all it depends on, hashed: the state, the shaders, the
+// vertex streams and the index range, and of the bindings what its shaders read. The same key twice in a render pass,
+// with nothing in between that forgets the keys, is the same picture twice.
+uint64_t Executor::repeat_key_of(const cmd::Draw& d) const {
+    if (d.indirect || d.draw_count || d.index_type < 0 || d.count <= 0) return 0;
+    const DepthStencilState& z = st_.depth_stencil;
+    auto same_again = [](unsigned op) { return op >= 1 && op <= 3; };  // KEEP, ZERO, REPLACE
+    if (st_.color.blend_enable || !z.depth_test || (z.depth_func != 3 && z.depth_func != 4 && z.depth_func != 7)) return 0;
+    if (z.stencil_test && !(same_again(z.front_fail) && same_again(z.front_zfail) && same_again(z.front_zpass) &&
+                            same_again(z.back_fail) && same_again(z.back_zfail) && same_again(z.back_zpass)))
+        return 0;
+    uint64_t h = 0x243F6A8885A308D3ull;
+    auto word = [&](uint64_t v) {
+        h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 31;
+    };
+    auto bytes = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            uint64_t v;
+            memcpy(&v, b + i, 8);
+            word(v);
+        }
+        uint64_t tail = n;
+        for (; i < n; i++) tail = tail << 8 | b[i];
+        word(tail);
+    };
+    for (int s = 0; s < kStages; s++) {
+        const ProgramStage* ps = st_.stages[s];
+        if (!ps) continue;
+        if (s != static_cast<int>(Stage::Vertex) && s != static_cast<int>(Stage::Fragment)) return 0;
+        word(reinterpret_cast<uint64_t>(ps));
+        word(st_.stage_generation[s]);
+        const StageBindings& b = st_.bindings[s];
+        bool textures = false;
+        for (const Resource& r : ps->shader.resources) {
+            if (r.kind == Resource::UniformBuffer) {
+                const int index = static_cast<int>(r.cbuf_index) - static_cast<int>(kUniformBankBase);
+                if (index >= 0 && index < kMaxUniforms) word(b.uniforms[index].address), word(b.uniforms[index].size);
+                else if (r.cbuf_index == kTextureHandleBank) textures = true;
+            } else if (r.kind == Resource::Texture) {
+                textures = true;
+            } else {
+                return 0;  // storage, images, texel buffers: not tried
+            }
+        }
+        if (textures) word(texture_binds_[s]);
+    }
+    word(reinterpret_cast<uint64_t>(st_.texture_pool.get()));
+    word(reinterpret_cast<uint64_t>(st_.sampler_pool.get()));
+    bytes(&st_.viewport, sizeof st_.viewport);
+    bytes(&st_.scissor, sizeof st_.scissor);
+    bytes(st_.blend, sizeof st_.blend);
+    bytes(&st_.color, sizeof st_.color);
+    bytes(&st_.masks, sizeof st_.masks);
+    bytes(&st_.depth_stencil, sizeof st_.depth_stencil);
+    bytes(&st_.polygon, sizeof st_.polygon);
+    bytes(&st_.multisample, sizeof st_.multisample);
+    bytes(st_.stencil_ref, sizeof st_.stencil_ref);
+    bytes(st_.stencil_mask, sizeof st_.stencil_mask);
+    bytes(st_.stencil_value_mask, sizeof st_.stencil_value_mask);
+    bytes(st_.depth_bias, sizeof st_.depth_bias);
+    bytes(st_.blend_color, sizeof st_.blend_color);
+    bytes(&st_.alpha_ref, sizeof st_.alpha_ref);
+    word(uint64_t{st_.scissor_set} | uint64_t{st_.primitive_restart} << 1 | uint64_t{st_.restart_index} << 8 | uint64_t{st_.patch_size} << 40);
+    bytes(st_.attribs.data(), st_.attribs.size() * sizeof(VertexAttribState));
+    bytes(st_.streams.data(), st_.streams.size() * sizeof(VertexStreamState));
+    for (size_t k = 0; k < st_.streams.size() && k < static_cast<size_t>(kMaxVertexBuffers); k++)
+        word(st_.vertex_buffers[k].address), word(st_.vertex_buffers[k].size);
+    word(d.index_address);
+    word(static_cast<uint64_t>(static_cast<uint32_t>(d.count)) << 32 | static_cast<uint32_t>(d.first));
+    word(static_cast<uint64_t>(static_cast<uint32_t>(d.base_vertex)) << 32 | static_cast<uint32_t>(d.base_instance));
+    word(static_cast<uint64_t>(static_cast<uint32_t>(d.instances)) << 32 | static_cast<uint32_t>(d.primitive) << 8 |
+         static_cast<uint32_t>(d.index_type & 0xff));
+    return h ? h : 1;
+}
+
 void Executor::draw(const cmd::Draw& in) {
     if (draw_frame_ != frame_) draw_frame_ = frame_, frame_draw_ = 0;
     else frame_draw_++;
@@ -8043,6 +8269,17 @@ void Executor::draw(const cmd::Draw& in) {
     }
     maybe_split();
     if (scene_wanted_) note_scene_view();
+    // A draw already made in this render pass, that can change nothing now (repeat_seen_)
+    const uint64_t repeat_key = skip_repeats_ || dup_count_ ? repeat_key_of(in) : 0;
+    early_repeat_ = repeat_key && in_render_pass_ && !targets_changed_ && repeat_seen_.has(repeat_key);
+    if (early_repeat_) {
+        repeat_early_++;
+        if (skip_repeats_) {
+            repeat_skipped_++;
+            if (frame_ == trace_frame_) NVN_LOG("F   draw skipped: the same as an earlier one of this pass\n");
+            return;
+        }
+    }
     const VkContext& context = *vk();
     if (shadow_pass() && NVN_FLAG("no_shadows")) {
         if (!shadow_skip_logged_) {
@@ -9132,6 +9369,55 @@ void Executor::draw(const cmd::Draw& in) {
         else
             vkCmdDrawIndexed(cmd_, static_cast<uint32_t>(d.count), std::max(d.instances, 1), 0, vertex_offset, d.base_instance);
     } else if (cached_index_buffer) {
+        // DEBUG (<data>/dup_count, live; counted, nothing skipped): is this draw, for Vulkan, the same as an earlier one
+        // of this render pass? The same pipeline, descriptor set and offsets, dynamic state, vertex and index buffers
+        // and counts. RE6's second geometry pass seemed to draw some 500 objects twice with nothing changed (a frame
+        // record, 2026-11-29); `idle` are those that could change nothing: no blending, a depth test that an equal
+        // depth passes, stencil operations that give the same value again.
+        if (dup_count_) {
+            uint64_t h = 0xcbf29ce484222325ull;
+            auto mix = [&](const void* p, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(p);
+                for (size_t i = 0; i + 8 <= n; i += 8) {
+                    uint64_t v;
+                    memcpy(&v, b + i, 8);
+                    h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+                    h ^= h >> 29;
+                }
+                for (size_t i = n & ~size_t{7}; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+            };
+            auto word = [&](uint64_t v) { mix(&v, sizeof v); };
+            word(reinterpret_cast<uint64_t>(bound_graphics_));
+            word(reinterpret_cast<uint64_t>(set));
+            mix(dynamic_offsets.data(), dynamic_offsets.size() * sizeof(uint32_t));
+            word(dynamic_offsets.size());
+            mix(&ds, sizeof ds);
+            word(bound_vertex_input_);
+            for (uint32_t used = vertex_inputs; used;) {
+                const auto k = take_location(used);
+                word(reinterpret_cast<uint64_t>(bind_buf[k]));
+                word(bind_off[k]);
+            }
+            word(reinterpret_cast<uint64_t>(cached_index_buffer));
+            word(cached_index_offset);
+            word(static_cast<uint64_t>(d.index_type) << 32 | static_cast<uint32_t>(d.count));
+            word(static_cast<uint64_t>(std::max(d.instances, 1)) << 32 | static_cast<uint32_t>(vertex_offset));
+            word(static_cast<uint64_t>(d.base_instance) << 8 | static_cast<uint8_t>(d.primitive));
+            const DepthStencilState& z = st_.depth_stencil;
+            auto same_again = [](unsigned op) { return op >= 1 && op <= 3; };  // KEEP, ZERO, REPLACE
+            const bool idle = !st_.color.blend_enable && !writes_storage && z.depth_test &&
+                              (z.depth_func == 3 || z.depth_func == 4 || z.depth_func == 7) &&
+                              (!z.stencil_test || (same_again(z.front_fail) && same_again(z.front_zfail) && same_again(z.front_zpass) &&
+                                                   same_again(z.back_fail) && same_again(z.back_zfail) && same_again(z.back_zpass)));
+            if (!dup_seen_.insert(h).second) {
+                dup_draws_++;
+                dup_idle_ += idle;
+                dup_indices_ += idle ? static_cast<uint64_t>(d.count) : 0;
+            } else if (early_repeat_) {
+                repeat_mismatch_++;  // the key said a repeat, and Vulkan would get something else: the key misses something
+            }
+            dup_total_++;
+        }
         bind_index(cached_index_buffer, cached_index_offset,
                    d.index_type == 2 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
         vkCmdDrawIndexed(cmd_, static_cast<uint32_t>(d.count), std::max(d.instances, 1), 0, vertex_offset, d.base_instance);
@@ -9151,6 +9437,13 @@ void Executor::draw(const cmd::Draw& in) {
                   static_cast<uint32_t>(d.base_instance));
     }
     if (writes_storage) storage_since_barrier_ = true;
+    if (skip_repeats_ || dup_count_) {
+        // A draw that keeps what it changes behind its own depth leaves earlier draws' repeats idle; any other one
+        // (blending, no depth write, no depth test, a storage write) doesn't
+        const DepthStencilState& z = st_.depth_stencil;
+        if (st_.color.blend_enable || !z.depth_test || !z.depth_write || writes_storage) repeat_seen_.clear();
+        else if (repeat_key) repeat_seen_.add(repeat_key);
+    }
     note_pass_writes();
     publish_storage_writes(textures, "imagen de un draw");
     if (loading_armed_ && (loading_log_ || !loading_matches_.empty())) {
@@ -12049,6 +12342,16 @@ void Executor::profile_frame() {
     NVN_LOG("perfil: %.1f ms/frame en el executor (%.1f esperando a la GPU), %.1f envíos, %.0f draws y %.1f render passes por frame\n",
             prof_run_us_ / double(period) / 1000.0, prof_gpu_wait_us_ / double(period) / 1000.0, prof_submits_ / double(period),
             (draws_ - prof_draws_) / double(period), prof_render_passes_ / double(period));
+    if (dup_count_ && dup_total_)
+        NVN_LOG("perfil dup_count (per frame): %.0f indexed draws, %.0f the same for Vulkan as an earlier one of their render pass, "
+                "%.0f of those idle (%.0f indices)\n", dup_total_ / double(period), dup_draws_ / double(period),
+                dup_idle_ / double(period), dup_indices_ / double(period));
+    if ((dup_count_ || skip_repeats_) && (repeat_early_ || repeat_skipped_))
+        NVN_LOG("perfil repeats (per frame): %.0f draws with the key of an earlier one of their render pass, %.0f skipped; "
+                "%.0f of them Vulkan would have got differently (dup_count: should be 0)\n", repeat_early_ / double(period),
+                repeat_skipped_ / double(period), repeat_mismatch_ / double(period));
+    repeat_early_ = repeat_skipped_ = repeat_mismatch_ = 0;
+    dup_total_ = dup_draws_ = dup_idle_ = dup_indices_ = 0;
     NVN_LOG("perfil compute: %.1f dispatches y %.1f esperas por write-back por frame; lecturas de lo escrito: vértices %llu, "
             "índices %llu, ubo %llu, ssbo %llu, indirecto %llu, ssbo de compute %llu; %zu rangos\n",
             (dispatches_ - prof_dispatches_) / double(period), prof_writebacks_ / double(period), (unsigned long long)prof_reads_[0],
@@ -12763,6 +13066,7 @@ bool game_gpu_frame(uint64_t& serial, int64_t& ns) {
     return true;
 }
 uint64_t last_frame_run_ns() { return g_last_frame_run_ns.load(std::memory_order_relaxed); }
+uint64_t gpu_work_ns() { return g_gpu_work_ns.load(std::memory_order_relaxed); }
 void request_trace(bool full) { g_trace_request.store(full ? 2 : 1, std::memory_order_relaxed); }
 
 namespace {

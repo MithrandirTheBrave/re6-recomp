@@ -317,6 +317,9 @@ void next_frame();
 // frame presentado (la suma de sus envíos).
 bool game_gpu_frame(uint64_t& serial, int64_t& ns);
 uint64_t last_frame_run_ns();
+// The GPU's time on the executor's command buffers since the app began, ns (the frame counter's GPU load where the
+// phone's own figure can't be read)
+uint64_t gpu_work_ns();
 // DEPURACIÓN: traza del frame siguiente pedida desde el código (el detector de destellos de window.cpp); full: con los
 // render targets, como <datos>/trazar con "completa".
 void request_trace(bool full);
