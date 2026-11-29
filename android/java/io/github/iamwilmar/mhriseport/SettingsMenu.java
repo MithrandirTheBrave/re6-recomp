@@ -234,7 +234,7 @@ final class SettingsMenu {
                 buildLowEnd();
                 buildDisplay();
                 header(tr("More", "更多"));
-                pageRow(tr("Filters", "滤镜"), tr("The PS1 look and the colour filter.", "PS1 风格滤镜与色彩滤镜。"), this::buildFilters);
+                pageRow(tr("Filters", "滤镜"), tr("The VHS and PS1 looks and the colour filter.", "录像带滤镜、PS1 风格滤镜与色彩滤镜。"), this::buildFilters);
                 pageRow(tr("Graphics", "图形"), tr("Effects, detail and textures.", "特效、细节与纹理。"), this::buildGraphics);
                 pageRow(tr("Frame generation", "帧生成"), tr("Frames made between the game's.", "在游戏帧之间插入生成的帧。"), this::buildFrameGen);
                 break;
@@ -359,7 +359,7 @@ final class SettingsMenu {
                 });
     }
 
-    // ---- Filters: the PS1 look and the colour filter (nvn/picture_filter.cpp; live) ----
+    // ---- Filters: the VHS and PS1 looks and the colour filter (nvn/picture_filter.cpp; live) ----
     private int iniNumber(String name) {
         String v = ini.get(name);
         if (v == null) return 0;
@@ -378,6 +378,14 @@ final class SettingsMenu {
             "color_contrast", "color_brightness"};
 
     private void buildFilters() {
+        header(tr("VHS filter", "录像带滤镜"));
+        flag(tr("VHS look", "录像带风格"),
+                tr("The picture as a tape of it played on a TV: about 480 soft lines, colours that smear over outlines, "
+                        + "tape noise, lines that wobble a little and a bent strip at the bottom where the heads switch. "
+                        + "Menus and text get soft too. It costs less than FSR, which is left out while a filter is on. "
+                        + "With the PS1 look on as well, this one is shown. Applies at once.",
+                        "让画面像电视上播放的录像带：约 480 行的柔和画面、颜色溢出轮廓的拖影、磁带噪点、轻微的行抖动，以及底部磁头切换的扭曲条。菜单和文字也会变糊。开销比 FSR 还低（开启滤镜时不使用 FSR）。同时开着 PS1 风格时显示这一个。立即生效。"),
+                "vhs_filter", false);
         header(tr("PS1 filter", "PS1 滤镜"));
         flag(tr("PS1 look", "PS1 风格"),
                 tr("The picture as a TV of the late 90s showed a PlayStation: big pixels on a grid of about 240 lines, "
@@ -2434,7 +2442,7 @@ final class SettingsMenu {
         "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "aspect_fit", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
-        "fps_45", "fps_30", "fps_90", "fps_120", "fps_144", "ps1_filter", "ps1_scanlines", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
+        "fps_45", "fps_30", "fps_90", "fps_120", "fps_144", "ps1_filter", "ps1_scanlines", "vhs_filter", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
         "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "model_detail_high", "model_detail_low",
         "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "no_dynamic_shadows",

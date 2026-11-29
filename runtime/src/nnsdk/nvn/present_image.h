@@ -44,4 +44,8 @@ PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr
 // The last step of FSR and of the picture filters: their finished picture (`out`, the size of `at`'s extent) onto the
 // swapchain image at `at`. A copy; with the images turned, a draw that turns it.
 void put_picture(VkCommandBuffer cmd, VkImage out, VkImageView out_view, VkImage target, VkFormat format, VkRect2D at);
+// The same for a finished picture of another size (`size`), scaled to `at` with a linear filter (the VHS filter works
+// on a small picture)
+void put_picture_scaled(VkCommandBuffer cmd, VkImage out, VkImageView out_view, VkExtent2D size, VkImage target, VkFormat format,
+                        VkRect2D at);
 } // namespace nvn

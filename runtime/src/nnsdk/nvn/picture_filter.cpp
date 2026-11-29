@@ -18,10 +18,10 @@ namespace nvn::picture_filter {
 namespace {
 
 struct Settings {
-    bool ps1 = false, scanlines = false;
+    bool ps1 = false, scanlines = false, vhs = false;
     float hue = 0, saturation = 0, temperature = 0, tint = 0, contrast = 0, brightness = 0;
     bool colour() const { return hue || saturation || temperature || tint || contrast || brightness; }
-    bool any() const { return ps1 || scanlines || colour(); }
+    bool any() const { return ps1 || scanlines || vhs || colour(); }
 };
 
 // The settings, read from mhr.ini at most once a second (it's the presenting thread: no file per frame)
@@ -39,6 +39,7 @@ const Settings& settings() {
     Settings n;
     n.ps1 = nnsdk::ini::on(values, "ps1_filter", false);
     n.scanlines = nnsdk::ini::on(values, "ps1_scanlines", false);
+    n.vhs = nnsdk::ini::on(values, "vhs_filter", false);
     n.hue = number("color_hue", -180, 180);
     n.saturation = number("color_saturation", -100, 100);
     n.temperature = number("color_temperature", -100, 100);
@@ -98,9 +99,17 @@ uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
     return UINT32_MAX;
 }
 
+// The size the filters work at for a picture `out` big on the window: its own, or with the VHS filter about 480 lines
+// in the same shape (a tape has no more, and the scaling up afterwards is part of the look)
+VkExtent2D work_extent(const Settings& s, VkExtent2D out) {
+    if (!s.vhs || out.height <= 480 || !out.width) return out;
+    return {std::max(1u, static_cast<uint32_t>(std::lround(480.0 * out.width / out.height))), 480};
+}
+
 class Filter {
 public:
-    void release_if_resized(VkExtent2D out) {
+    void release_if_resized(VkExtent2D window) {
+        const VkExtent2D out = work_extent(settings(), window);
         if (!out_.image || (extent_.width == out.width && extent_.height == out.height)) return;
         std::lock_guard lock(vk_queue_mutex());
         if (vkQueueWaitIdle(vk()->queue) != VK_SUCCESS) return;
@@ -109,9 +118,10 @@ public:
     }
 
     bool record(VkCommandBuffer cmd, VkImageView src, VkExtent2D in, VkExtent2D viewport, VkImage dst, VkFormat format,
-                VkExtent2D out, VkOffset2D at) {
+                VkExtent2D window, VkOffset2D at) {
         const Settings& s = settings();
         if (failed_ || !src || !s.any() || format != VK_FORMAT_R8G8B8A8_UNORM) return false;
+        const VkExtent2D out = work_extent(s, window);
         if (!setup() || !image(out)) return false;
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
@@ -133,9 +143,13 @@ public:
         const M cm = colour_matrix(s);
         float pc[20] = {float(viewport.width) / float(in.width), float(viewport.height) / float(in.height), 0, 0,
                         float(out.width), float(out.height), s.ps1 ? 1.0f : 0.0f, s.scanlines ? 1.0f : 0.0f};
+        // The VHS filter (it takes the PS1 look's place while both are on): its own shader, with a number that changes
+        // every frame where the PS1 switch goes (the noise and the lines' wobble)
+        const bool vhs = s.vhs && vhs_pipeline_;
+        if (vhs) pc[6] = static_cast<float>(++vhs_frame_ % 4096), pc[7] = 0.0f;
         for (int r = 0; r < 3; r++)
             for (int c = 0; c < 4; c++) pc[8 + r * 4 + c] = cm.m[r][c];
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vhs ? vhs_pipeline_ : pipeline_);
         VkDescriptorImageInfo source{sampler_, src, VK_IMAGE_LAYOUT_GENERAL}, store{VK_NULL_HANDLE, out_.view, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
         w[0].dstBinding = 0;
@@ -149,7 +163,8 @@ public:
         push_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 2, w);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         vkCmdDispatch(cmd, (out.width + 7) / 8, (out.height + 7) / 8, 1);
-        put_picture(cmd, out_.image, out_.view, dst, format, {at, out});
+        if (out.width == window.width && out.height == window.height) put_picture(cmd, out_.image, out_.view, dst, format, {at, out});
+        else put_picture_scaled(cmd, out_.image, out_.view, out, dst, format, {at, window});
         return true;
     }
 
@@ -211,6 +226,16 @@ private:
         const VkResult r = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline_);
         vkDestroyShaderModule(c->device, module, nullptr);
         if (r != VK_SUCCESS) return fail("vkCreateComputePipelines");
+        // The VHS filter's shader, with the same layout (without it, the other filters still work)
+        mi.codeSize = sizeof k_picture_vhs_spv;
+        mi.pCode = k_picture_vhs_spv;
+        if (vkCreateShaderModule(c->device, &mi, nullptr, &module) == VK_SUCCESS) {
+            ci.stage.module = module;
+            if (vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, nullptr, &vhs_pipeline_) != VK_SUCCESS)
+                vhs_pipeline_ = VK_NULL_HANDLE;
+            vkDestroyShaderModule(c->device, module, nullptr);
+        }
+        if (!vhs_pipeline_) NVN_LOG("filtros de imagen: the VHS filter's pipeline was not made\n");
         NVN_LOG("filtros de imagen: listos\n");
         return true;
     }
@@ -258,6 +283,8 @@ private:
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkPipeline vhs_pipeline_ = VK_NULL_HANDLE;
+    uint32_t vhs_frame_ = 0;
     Image out_;
     VkExtent2D extent_{};
 };

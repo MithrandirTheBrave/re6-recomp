@@ -53,6 +53,27 @@ void put_picture(VkCommandBuffer cmd, VkImage out, VkImageView out_view, VkImage
     vkCmdCopyImage(cmd, out, VK_IMAGE_LAYOUT_GENERAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 }
 
+void put_picture_scaled(VkCommandBuffer cmd, VkImage out, VkImageView out_view, VkExtent2D size, VkImage target, VkFormat format,
+                        VkRect2D at) {
+    VkMemoryBarrier rw{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    rw.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    if (present_rotate::degrees()) {
+        rw.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &rw, 0,
+                             nullptr, 0, nullptr);
+        if (present_rotate::draw(cmd, out_view, size, {{0, 0}, size}, true, target, format, at)) return;
+    }
+    rw.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &rw, 0, nullptr, 0,
+                         nullptr);
+    VkImageBlit b{};
+    b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    b.srcOffsets[1] = {static_cast<int32_t>(size.width), static_cast<int32_t>(size.height), 1};
+    b.dstOffsets[0] = {at.offset.x, at.offset.y, 0};
+    b.dstOffsets[1] = {at.offset.x + static_cast<int32_t>(at.extent.width), at.offset.y + static_cast<int32_t>(at.extent.height), 1};
+    vkCmdBlitImage(cmd, out, VK_IMAGE_LAYOUT_GENERAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+}
+
 PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr_view, VkExtent2D size, VkRect2D crop,
                      VkImage target, VkFormat format, VkExtent2D extent, VkImageView filter_view, VkImageView source_view) {
     const auto out = picture_rect(extent);

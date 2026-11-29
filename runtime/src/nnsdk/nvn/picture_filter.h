@@ -2,6 +2,8 @@
 // The picture filters at present (shaders/picture_filter.comp), from the settings menu's Graphics & Audio > Filters, live:
 //  - ps1_filter: the PS1 look (a ~240-line grid of big pixels, 15-bit colour with an ordered dither, a CRT's saturation);
 //    ps1_scanlines: dark lines between the 240;
+//  - vhs_filter: the picture as a tape of it on a TV (shaders/picture_vhs.comp): about 480 lines, soft luma with a halo
+//    beside edges, smeared chroma, tape noise and lines that wobble. It takes the PS1 look's place while both are on;
 //  - the colour filter: color_hue (-180..180 degrees), color_saturation, color_temperature, color_tint, color_contrast,
 //    color_brightness (-100..100 each), numbers in mhr.ini.
 // With any of them on, the game's picture goes through one compute pass to the window (FSR is left out meanwhile).
