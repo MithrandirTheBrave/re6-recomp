@@ -269,14 +269,15 @@ void forget_targets() {
     S.targets.clear();
 }
 
-void turn_pixels(const uint32_t* in, uint32_t w, uint32_t h, uint32_t* out) {
-    // out is h wide and w tall
+void turn_pixels(const uint32_t* in, uint32_t stride, uint32_t w, uint32_t h, uint32_t* out) {
+    // out is h wide and w tall, written in order (it may be mapped GPU memory: never read, and slow out of order).
+    // Turned 90, its (X, Y) is the bitmap's (Y, h - 1 - X); turned 270, (w - 1 - Y, X).
     if (S.degrees == 90) {
-        for (uint32_t y = 0; y < h; y++)
-            for (uint32_t x = 0; x < w; x++) out[x * h + (h - 1 - y)] = in[y * w + x];
+        for (uint32_t y = 0; y < w; y++)
+            for (uint32_t x = 0; x < h; x++) *out++ = in[size_t{h - 1 - x} * stride + y];
     } else {
-        for (uint32_t y = 0; y < h; y++)
-            for (uint32_t x = 0; x < w; x++) out[(w - 1 - x) * h + y] = in[y * w + x];
+        for (uint32_t y = 0; y < w; y++)
+            for (uint32_t x = 0; x < h; x++) *out++ = in[size_t{x} * stride + (w - 1 - y)];
     }
 }
 

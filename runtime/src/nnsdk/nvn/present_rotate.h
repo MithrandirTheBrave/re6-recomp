@@ -30,7 +30,7 @@ bool draw(VkCommandBuffer cmd, VkImageView source, VkExtent2D size, VkRect2D cro
 // The swapchain is going away: its views and framebuffers too
 void forget_targets();
 
-// A w x h bitmap turned the same way: h x w, into `out`
-void turn_pixels(const uint32_t* in, uint32_t w, uint32_t h, uint32_t* out);
+// The top left w x h of a bitmap (`stride` pixels a row) turned the same way: h x w, into `out`, written in order
+void turn_pixels(const uint32_t* in, uint32_t stride, uint32_t w, uint32_t h, uint32_t* out);
 
 }  // namespace nvn::present_rotate
