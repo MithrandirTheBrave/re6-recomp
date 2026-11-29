@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/present_image.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/shaders/spirv.h"
@@ -70,15 +71,7 @@ public:
         // RCAS: de mid_ a out_, con la nitidez en "stops" (0 = la máxima; 0,25 un poco menos, sin halos).
         const uint32_t rcas[4] = {as_uint(std::exp2(-0.25f)), 0, 0, 0};
         dispatch(cmd, rcas_, mid_.view, out_.view, rcas, sizeof rcas, out);
-        rw.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &rw, 0, nullptr,
-                             0, nullptr);
-
-        VkImageCopy region{};
-        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.extent = {out.width, out.height, 1};
-        region.dstOffset = {at.x, at.y, 0};
-        vkCmdCopyImage(cmd, out_.image, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        put_picture(cmd, out_.image, out_.view, dst, format, {at, out});
         return true;
     }
 
@@ -194,7 +187,7 @@ private:
         if (mid_.image && extent_.width == out.width && extent_.height == out.height) return true;
         if (mid_.image) return false;
         if (!image(mid_, out, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) ||
-            !image(out_, out, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+            !image(out_, out, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) {
             release(mid_);
             release(out_);
             return fail("no se crearon sus imágenes");

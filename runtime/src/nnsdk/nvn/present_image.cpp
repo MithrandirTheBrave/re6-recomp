@@ -2,6 +2,7 @@
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/picture_filter.h"
+#include "nnsdk/nvn/present_rotate.h"
 #include "nnsdk/nvn/resource_access.h"
 #include <algorithm>
 #include <cmath>
@@ -33,11 +34,31 @@ VkRect2D picture_crop(VkExtent2D source, VkRect2D crop) {
     crop.extent.height = crop.extent.height ? std::min(crop.extent.height, height) : height;
     return crop;
 }
+void put_picture(VkCommandBuffer cmd, VkImage out, VkImageView out_view, VkImage target, VkFormat format, VkRect2D at) {
+    VkMemoryBarrier rw{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    rw.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    if (present_rotate::degrees()) {
+        rw.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &rw, 0,
+                             nullptr, 0, nullptr);
+        if (present_rotate::draw(cmd, out_view, at.extent, {{0, 0}, at.extent}, false, target, format, at)) return;
+    }
+    rw.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &rw, 0, nullptr, 0,
+                         nullptr);
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {at.extent.width, at.extent.height, 1};
+    region.dstOffset = {at.offset.x, at.offset.y, 0};
+    vkCmdCopyImage(cmd, out, VK_IMAGE_LAYOUT_GENERAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+}
+
 PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr_view, VkExtent2D size, VkRect2D crop,
-                     VkImage target, VkFormat format, VkExtent2D extent, VkImageView filter_view) {
+                     VkImage target, VkFormat format, VkExtent2D extent, VkImageView filter_view, VkImageView source_view) {
     const auto out = picture_rect(extent);
     constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (out.extent.width != extent.width || out.extent.height != extent.height) {
+    const bool turned = present_rotate::degrees() != 0;  // (then each path's draw clears around the picture)
+    if (!turned && (out.extent.width != extent.width || out.extent.height != extent.height)) {
         const VkClearColorValue black{};
         vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &color);
         order_present_writes(cmd, target);
@@ -47,6 +68,10 @@ PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr
         picture_filter::record(cmd, filter_view, size, crop.extent, target, format, out.extent, out.offset))
         return PicturePath::Fsr;
     if (fsr_view && fsr::record(cmd, fsr_view, size, crop.extent, target, format, out.extent, out.offset)) return PicturePath::Fsr;
+    if (turned && source_view) {
+        sync_image(cmd, source, color, prior_writes, AccessScope{VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT});
+        if (present_rotate::draw(cmd, source_view, size, crop, true, target, format, out)) return PicturePath::Blit;
+    }
     sync_image(cmd, source, color, prior_writes, transfer_read);
     VkImageBlit b{};
     b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};

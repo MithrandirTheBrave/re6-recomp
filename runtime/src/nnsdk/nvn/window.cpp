@@ -26,6 +26,7 @@
 #include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/picture_filter.h"
 #include "nnsdk/nvn/hud.h"
+#include "nnsdk/nvn/present_rotate.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
 #include "nnsdk/nvn/present_probe.h"
 #include "nnsdk/nvn/nvn.h"
@@ -103,7 +104,21 @@ bool init_presenter(nvn::VkContext& c) {
     return false;
 }
 
-bool g_prerotate_applied = false;  // EXPERIMENT: what build_swapchain saw of prerotate_test
+// Pre-rotation (present_rotate.h): the swapchain in the panel's orientation when Android shows the window turned a
+// quarter, unless a path that isn't turned is on (the frame generator, the capture switches) or <data>/no_prerotate
+// says no. A change of those switches builds the swapchain again.
+bool prerotate_off() {
+    return NVN_FLAG("no_prerotate") || NVN_FLAG("lsfg") || NVN_FLAG("capture_layers") || NVN_FLAG("capture_flash");
+}
+bool g_prerotate_off = false;  // what build_swapchain saw
+VkSurfaceTransformFlagBitsKHR wanted_transform(const VkSurfaceCapabilitiesKHR& caps, bool off) {
+    const VkSurfaceTransformFlagsKHR quarter = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    if (!off && (caps.currentTransform & quarter) && (caps.supportedTransforms & caps.currentTransform) &&
+        nvn::present_rotate::available())
+        return caps.currentTransform;
+    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) return VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    return caps.currentTransform;
+}
 
 bool build_swapchain(nvn::Window& w) {
     nvn::VkContext* c = nvn::vk();
@@ -124,21 +139,14 @@ bool build_swapchain(nvn::Window& w) {
     for (const VkSurfaceFormatKHR& f : formats)
         if (f.format == VK_FORMAT_R8G8B8A8_UNORM) format = f;
 
-    // La pantalla de la Flip es vertical de fábrica (1080x1920) y Android la usa girada: el surface
-    // da el tamaño ya en horizontal (1920x1080) con una rotación de 90°. Pretransformar obligaría a
-    // dibujar girado (el blit no puede), así que se pide sin transformar y la gira el compositor.
+    // The window's size is in the picture's orientation (a portrait panel shown turned gives 1920x1080 with a rotation
+    // of 90 degrees). Turned by us, the images are the other way round.
     w.extent = caps.currentExtent;
-    VkSurfaceTransformFlagBitsKHR transform = caps.currentTransform;
-    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    // EXPERIMENT (2026-11-28, <data>/prerotate_test, live: the swapchain is rebuilt): the swapchain in the panel's own
-    // orientation, as if we turned the picture ourselves, to measure what the compositor's turning costs (a Legion Y700's
-    // panel is portrait: its composer refuses to turn an RGBA layer and SurfaceFlinger composes the game with the GPU,
-    // every frame). The picture is NOT turned: it comes out sideways and squashed while the switch is on.
-    g_prerotate_applied = NVN_FLAG("prerotate_test");
-    if (g_prerotate_applied && (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR))) {
-        transform = caps.currentTransform;
-        w.extent = {caps.currentExtent.height, caps.currentExtent.width};
-    }
+    g_prerotate_off = prerotate_off();
+    const VkSurfaceTransformFlagBitsKHR transform = wanted_transform(caps, g_prerotate_off);
+    const int degrees = transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 90 : transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ? 270 : 0;
+    nvn::present_rotate::set(degrees, w.extent);
+    w.transform = transform;
     NVN_LOG("swapchain %ux%u (transformación actual 0x%x, usada 0x%x)\n", w.extent.width, w.extent.height,
             caps.currentTransform, transform);
     VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -147,7 +155,7 @@ bool build_swapchain(nvn::Window& w) {
     info.imageFormat = format.format;
     w.format = format.format;
     info.imageColorSpace = format.colorSpace;
-    info.imageExtent = w.extent;
+    info.imageExtent = degrees ? VkExtent2D{w.extent.height, w.extent.width} : w.extent;
     info.imageArrayLayers = 1;
     info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     const bool capture_layers = NVN_FLAG("capture_layers");
@@ -192,6 +200,7 @@ void destroy_swapchain(nvn::Window& w) {
         vkDestroySemaphore(c->device, image.ready, nullptr);
     }
     w.images.clear();
+    nvn::present_rotate::forget_targets();
     if (w.swapchain) vkDestroySwapchainKHR(c->device, w.swapchain, nullptr);
     if (w.surface) vkDestroySurfaceKHR(c->instance, w.surface, nullptr);
     w.swapchain = VK_NULL_HANDLE;
@@ -661,7 +670,7 @@ float game_max_fps(int cap) {
 void follow_native_window(nvn::Window& w) {
     NnsdkWindow* state = nnsdk::host().window_state;
     const uint32_t serial = state ? state->serial.load(std::memory_order_acquire) : 0;
-    if (w.swapchain && NVN_FLAG("prerotate_test") != g_prerotate_applied) w.rebuild = true;  // EXPERIMENT
+    if (w.swapchain && prerotate_off() != g_prerotate_off) w.rebuild = true;
     {  // EXPERIMENT (<data>/swapchain_again, live): each change of the switch builds the swapchain again, nothing else
         static bool again = false;
         if (w.swapchain && NVN_FLAG("swapchain_again") != again) {
@@ -742,6 +751,22 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) w.rebuild = true;
         NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
         return;  // el fence sigue señalado (se reinicia después): este contexto no se queda esperando para siempre
+    }
+    if (r == VK_SUBOPTIMAL_KHR) {
+        // The surface would rather have another transform. Without pre-rotation that is every frame on a portrait
+        // panel (and nothing to do); with it, the device was turned over, or Android began to show the window turned
+        // after the swapchain was made: once a second, see if the one we would choose now is another.
+        static int64_t next = 0;
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        VkSurfaceCapabilitiesKHR caps;
+        if (now >= next && vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->gpu, w.surface, &caps) == VK_SUCCESS) {
+            next = now + 1'000'000'000;
+            if (wanted_transform(caps, g_prerotate_off) != w.transform) {
+                NVN_LOG("swapchain: the surface's transform is 0x%x now (ours 0x%x): built again\n", caps.currentTransform, w.transform);
+                w.rebuild = true;
+            }
+        }
     }
     // On a failed recording or submit, drain the acquisition before using this slot again.
     auto abandon = [&](VkResult error) {

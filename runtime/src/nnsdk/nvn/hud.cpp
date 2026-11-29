@@ -24,6 +24,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
+#include "nnsdk/nvn/present_rotate.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/ini.h"
 
@@ -157,7 +158,7 @@ public:
                            !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_shaders");
         if (!hidden_ && stats) {
             if (extent.width >= kX + kStatsW && extent.height >= kY + kStatsH &&
-                reserve(uploads.counter, kStatsW, kStatsH)) {
+                reserve(uploads.counter, kStatsW, kStatsH * rooms())) {
                 sample(now);
                 Buffer& b = *uploads.counter;
                 uint32_t bw = 0, bh = 0;
@@ -168,22 +169,40 @@ public:
                 region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 region.imageOffset = {kX, kY, 0};
                 region.imageExtent = {bw, bh, 1};
-                overlay_copy(cmd, b, image, region);
+                overlay_copy(cmd, b, image, region, kStatsW, kStatsH, true);
             }
-        } else if (!hidden_ && extent.width >= kX + kW && extent.height >= kY + kH && reserve(uploads.counter, kW, kH)) {
+        } else if (!hidden_ && extent.width >= kX + kW && extent.height >= kY + kH && reserve(uploads.counter, kW, kH * rooms())) {
             Buffer& b = *uploads.counter;
             draw(reinterpret_cast<Rgba*>(b.data), bgra);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.imageOffset = {kX, kY, 0};
             region.imageExtent = {kW, kH, 1};
-            overlay_copy(cmd, b, image, region);
+            overlay_copy(cmd, b, image, region, kW, kH, true);
         }
         record_panel(uploads, cmd, image, extent, bgra, now);
     }
 
 private:
-    static void overlay_copy(VkCommandBuffer cmd, const Buffer& b, VkImage image, const VkBufferImageCopy& region) {
+    // The swapchain's images turned (present_rotate.h): a bitmap is turned too, into the second half of its buffer
+    // (reserve is asked for twice the rows: rooms), and its copy goes where the turned rectangle is.
+    static uint32_t rooms() { return present_rotate::degrees() ? 2 : 1; }
+    // w x h: the whole bitmap; the region copies its top left part. again: the bitmap changed, it is turned again.
+    static void overlay_copy(VkCommandBuffer cmd, const Buffer& b, VkImage image, VkBufferImageCopy region, uint32_t w, uint32_t h,
+                             bool again) {
+        if (const int degrees = present_rotate::degrees()) {
+            auto* pixels = static_cast<uint32_t*>(b.data);
+            if (again) present_rotate::turn_pixels(pixels, w, h, pixels + size_t{w} * h);
+            const uint32_t rw = region.imageExtent.width, rh = region.imageExtent.height;
+            const VkRect2D to = present_rotate::turned({{region.imageOffset.x, region.imageOffset.y}, {rw, rh}});
+            // The part's place in the turned bitmap (h wide, w tall): its top right corner turned 90, its bottom left 270
+            const uint32_t x0 = degrees == 90 ? h - rh : 0, y0 = degrees == 90 ? 0 : w - rw;
+            region.bufferOffset = (VkDeviceSize{w} * h + VkDeviceSize{y0} * h + x0) * 4;
+            region.bufferRowLength = h;
+            region.bufferImageHeight = w;
+            region.imageOffset = {to.offset.x, to.offset.y, 0};
+            region.imageExtent = {to.extent.width, to.extent.height, 1};
+        }
         order_present_writes(cmd, image);
         vkCmdCopyBufferToImage(cmd, b.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     }
@@ -338,16 +357,22 @@ private:
         if (!visible) return;
         if (panel_w_ != w || panel_h_ != h || panel_bgra_ != bgra) panel_dirty_ = true;
         if (hidden_ != panel_drawn_hidden_) panel_dirty_ = true;  // lo apagaron con el fichero, desde fuera
+        if (panel_degrees_ != present_rotate::degrees()) panel_dirty_ = true;
         if (panel_dirty_) {
             // A submitted copy retains its immutable pixels until its own fence signals.
             if (panel_.use_count() > 1) panel_.reset();
-            if (!reserve(panel_, w, h)) return;
+            if (!reserve(panel_, w, h * rooms())) return;
+            panel_degrees_ = present_rotate::degrees();
             panel_w_ = w;
             panel_h_ = h;
             panel_bgra_ = bgra;
             panel_dirty_ = false;
             panel_drawn_hidden_ = hidden_;
             draw_panel(reinterpret_cast<Rgba*>(panel_->data), bgra);
+            if (panel_degrees_) {
+                auto* pixels = static_cast<uint32_t*>(panel_->data);
+                present_rotate::turn_pixels(pixels, w, h, pixels + size_t{w} * h);
+            }
         }
         // Asoma por el borde derecho: las `visible` primeras columnas del panel, pegadas al borde.
         VkBufferImageCopy region{};
@@ -357,7 +382,7 @@ private:
         region.imageOffset = {static_cast<int32_t>(extent.width - visible), 0, 0};
         region.imageExtent = {visible, h, 1};
         uploads.panel = panel_;
-        overlay_copy(cmd, *panel_, image, region);
+        overlay_copy(cmd, *panel_, image, region, w, h, false);
     }
     // La cabecera y una fila por ajuste: su nombre y un interruptor (verde con el pomo a la derecha, encendido; gris con el
     // pomo a la izquierda, apagado).
@@ -671,6 +696,7 @@ private:
     bool failed_ = false;
     bool hidden_ = true, flag_ = true, flag_seen_ = false;  // the counter off; what fps_on said last (inverted)
     bool panel_open_ = false, touch_seen_ = false, gesture_seen_ = false;
+    int panel_degrees_ = 0;  // how the panel's bitmap was turned when it was drawn (present_rotate)
     bool panel_dirty_ = true, panel_drawn_hidden_ = false;  // hay que redibujarlo; el estado con el que se dibujó
     bool choose_folder_ = false;                   // la fila "Cambiar carpeta" (el fichero <datos>/elegir_carpeta)
     bool tv_ = false;                              // the "TV mode" row (tv_mode in mhr.ini)

@@ -52,6 +52,7 @@
 #include "nnsdk/nvn/count_check.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/present_image.h"
+#include "nnsdk/nvn/present_rotate.h"
 #include "nnsdk/nvn/picture_filter.h"
 #include "nnsdk/nvn/vk_defer.h"
 #include "nnsdk/re6_sight.h"
@@ -11058,7 +11059,9 @@ PicturePath Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkForm
     const VkImageView fsr_view = fsr_ok && at_origin ? view(t, {}, ViewUse::Sampled) : VK_NULL_HANDLE;
     const VkImageView filter_view = at_origin && picture_filter::active() ? (fsr_view ? fsr_view : view(t, {}, ViewUse::Sampled))
                                                                           : VK_NULL_HANDLE;
-    return compose_picture(cmd, t.image, fsr_view, size, crop, dst, format, extent, filter_view);
+    // (the swapchain's images turned: the plain blit is a draw, which samples)
+    const VkImageView source_view = present_rotate::degrees() ? (fsr_view ? fsr_view : view(t, {}, ViewUse::Sampled)) : VK_NULL_HANDLE;
+    return compose_picture(cmd, t.image, fsr_view, size, crop, dst, format, extent, filter_view, source_view);
 }
 
 // DEPURACIÓN: copia una textura de color a RGBA8 en la CPU y la guarda como PPM en <datos>/volcados.

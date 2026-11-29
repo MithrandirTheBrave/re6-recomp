@@ -83,6 +83,7 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/window.cpp
   src/nnsdk/nvn/hud.cpp
   src/nnsdk/nvn/fsr.cpp
+  src/nnsdk/nvn/present_rotate.cpp
   src/nnsdk/nvn/picture_filter.cpp
   src/nnsdk/nvn/vk_defer.cpp
   src/nnsdk/os.cpp

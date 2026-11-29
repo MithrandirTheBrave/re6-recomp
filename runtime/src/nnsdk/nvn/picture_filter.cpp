@@ -9,6 +9,7 @@
 
 #include "nnsdk/ini.h"
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/nvn/present_image.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/shaders/spirv.h"
@@ -148,16 +149,7 @@ public:
         push_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 2, w);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         vkCmdDispatch(cmd, (out.width + 7) / 8, (out.height + 7) / 8, 1);
-        VkMemoryBarrier rw{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        rw.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        rw.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &rw, 0, nullptr,
-                             0, nullptr);
-        VkImageCopy region{};
-        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.extent = {out.width, out.height, 1};
-        region.dstOffset = {at.x, at.y, 0};
-        vkCmdCopyImage(cmd, out_.image, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        put_picture(cmd, out_.image, out_.view, dst, format, {at, out});
         return true;
     }
 
@@ -233,7 +225,7 @@ private:
         ii.mipLevels = ii.arrayLayers = 1;
         ii.samples = VK_SAMPLE_COUNT_1_BIT;
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (vkCreateImage(c->device, &ii, nullptr, &out_.image) != VK_SUCCESS) return fail("vkCreateImage");
         VkMemoryRequirements req;

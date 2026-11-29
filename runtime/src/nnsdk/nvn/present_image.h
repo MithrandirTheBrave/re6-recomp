@@ -36,6 +36,12 @@ inline void order_present_writes(VkCommandBuffer cmd, VkImage image) {
 VkRect2D picture_rect(VkExtent2D screen);
 VkRect2D picture_crop(VkExtent2D source, VkRect2D requested);
 enum class PicturePath { Clear, Blit, Fsr };
+// source_view: a sampled view of the source, for when the swapchain's images are turned (present_rotate.h) and the
+// plain blit has to be a draw.
 PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr_view, VkExtent2D size, VkRect2D crop,
-                     VkImage target, VkFormat format, VkExtent2D extent, VkImageView filter_view = VK_NULL_HANDLE);
+                     VkImage target, VkFormat format, VkExtent2D extent, VkImageView filter_view = VK_NULL_HANDLE,
+                     VkImageView source_view = VK_NULL_HANDLE);
+// The last step of FSR and of the picture filters: their finished picture (`out`, the size of `at`'s extent) onto the
+// swapchain image at `at`. A copy; with the images turned, a draw that turns it.
+void put_picture(VkCommandBuffer cmd, VkImage out, VkImageView out_view, VkImage target, VkFormat format, VkRect2D at);
 } // namespace nvn

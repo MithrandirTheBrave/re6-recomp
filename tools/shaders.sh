@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compila los shaders propios del runtime (runtime/src/nnsdk/nvn/shaders/*.comp) a SPIR-V con el glslc del NDK y los
+# Compila los shaders propios del runtime (runtime/src/nnsdk/nvn/shaders/*.comp, *.vert, *.frag) a SPIR-V con el glslc del NDK y los
 # deja como arrays en shaders/spirv.h (generado: se sube al repo para no depender de glslc al compilar).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,8 +24,9 @@ trap 'rm -f "$TMP" "$DIR"/*.spv "$DIR"/*.err' EXIT
   echo "#pragma once"
   echo "// Generado por tools/shaders.sh: no editar."
   echo "#include <cstdint>"
-  for src in "$DIR"/*.comp; do
+  for src in "$DIR"/*.comp "$DIR"/*.vert "$DIR"/*.frag; do
     name=$(basename "$src" .comp)
+    case "$src" in *.vert) name="$(basename "$src" .vert)_vert" ;; *.frag) name="$(basename "$src" .frag)_frag" ;; esac
     echo "#define HAVE_${name}_SPV 1"
     if "$GLSLC" -O --target-env=vulkan1.1 -I "$FSR" "$src" -o "$DIR/$name.spv" 2> "$DIR/$name.err"; then
       echo "inline constexpr uint32_t k_${name}_spv[] = {"
