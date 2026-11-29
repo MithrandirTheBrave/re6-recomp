@@ -94,8 +94,8 @@ and `romfs/nativeNXx64/serial.srt`, and that the RomFS is the same version as th
 ### Touch controls
 
 The default layout is made for RE6: the right thumb aims and shoots, the left stick floats (it appears where your thumb
-lands), and dragging on an empty spot turns the camera. With a controller connected the touch controls hide
-themselves; long-press an empty spot to hide or show them yourself.
+lands), and dragging on an empty spot turns the camera. Once a controller is used the touch controls hide
+themselves, and a touch on an empty spot brings them back; long-press an empty spot to hide or show them yourself.
 
 | Button | What it does |
 |---|---|
