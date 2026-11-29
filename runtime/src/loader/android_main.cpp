@@ -586,6 +586,12 @@ void touch_point(int32_t action, float x, float y, int64_t time_ns, int32_t widt
 
 bool mod_ui_hotkey(AInputEvent* event);  // (below, with the activity)
 void forget_held_keys();
+// A device sent input that counts as a controller's (a mapped key going down, a stick out of its dead zone, a hat or
+// a trigger): the activity is told once per device (GameActivity.padUsed), and from then on it counts as a connected
+// controller there. A device that only says it is a gamepad doesn't: Xiaomi phones keep a system device
+// "uinput-xiaomi" attached for good that reports itself as one and never sends anything, and the touch controls
+// stayed hidden on them.
+void pad_used(int32_t device);
 
 int32_t on_input(android_app* app, AInputEvent* event) {
     take_over(event);
@@ -629,6 +635,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN) {
             g_key_buttons |= bit;
             latch(bit);
+            pad_used(AInputEvent_getDeviceId(event));
         }
         else if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_UP)
             g_key_buttons &= ~bit;
@@ -712,6 +719,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         if (ry < -0.5f) b |= kStickRUp;
         if (ry > 0.5f) b |= kStickRDown;
         g_axis_buttons = b;
+        if (b || lx != 0.0f || ly != 0.0f || rx != 0.0f || ry != 0.0f) pad_used(AInputEvent_getDeviceId(event));  // (idle reports don't count)
         publish();
         return 1;
     }
@@ -945,6 +953,48 @@ void* mod_ui_toggler(void*) {
 }
 
 void forget_held_keys() { g_held_keys.clear(); }
+
+// The devices the activity has been told about (pad_used). GameActivity.nativePadForget empties it, so the next input
+// of each is told again (the activity forgot them: the player touched the screen, or one was unplugged).
+std::mutex g_pad_told_mutex;
+std::vector<int32_t> g_pad_told;
+
+void* pad_teller(void* arg) {
+    pthread_setname_np(pthread_self(), "Mando");
+    const jint device = static_cast<jint>(reinterpret_cast<intptr_t>(arg));
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs attach{JNI_VERSION_1_6, "Mando", nullptr};
+    if (g_activity && g_activity->vm->AttachCurrentThread(&env, &attach) == JNI_OK && env) {
+        jclass cls = env->GetObjectClass(g_activity->clazz);
+        jmethodID used = cls ? env->GetMethodID(cls, "padUsed", "(I)V") : nullptr;
+        if (env->ExceptionCheck()) env->ExceptionClear(), used = nullptr;
+        if (used) {
+            env->CallVoidMethod(g_activity->clazz, used, device);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        g_activity->vm->DetachCurrentThread();
+    }
+    return nullptr;
+}
+
+void pad_used(int32_t device) {
+    if (device <= 0) return;  // (not adb's virtual keys)
+    {
+        std::lock_guard lock(g_pad_told_mutex);
+        if (std::find(g_pad_told.begin(), g_pad_told.end(), device) != g_pad_told.end()) return;
+        if (g_pad_told.size() >= 16) g_pad_told.erase(g_pad_told.begin());
+        g_pad_told.push_back(device);
+    }
+    printf("[entrada] device %d sent a controller's input: the activity is told\n", device);
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, pad_teller, reinterpret_cast<void*>(static_cast<intptr_t>(device))) == 0)
+        pthread_detach(thread);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativePadForget(JNIEnv*, jclass) {
+    std::lock_guard lock(g_pad_told_mutex);
+    g_pad_told.clear();
+}
 
 bool mod_ui_hotkey(AInputEvent* event) {
     if (AInputEvent_getDeviceId(event) <= 0) return false;  // (not adb's virtual keys)

@@ -33,6 +33,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     static native void nativeTouch(long buttons, int sticksOn, float lx, float ly, float rx, float ry);
     static native void nativeTouchPoint(int action, float x, float y, long timeNs, int viewWidth, int viewHeight);
     static native void nativePad(float deadzone, float trigger, int rightAxes, long[] combos, long[] mapping);
+    static native void nativePadForget();
     static native void nativeTextAnswer(int serial, String text);
     static native void nativeTurbo(boolean on);
     // A motion sample (Motion.java): the gyroscope in rad/s and the acceleration in m/s², in the screen's axes
@@ -230,7 +231,10 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     private final android.hardware.input.InputManager.InputDeviceListener controllerListener =
             new android.hardware.input.InputManager.InputDeviceListener() {
                 @Override public void onInputDeviceAdded(int id) { updateControllerHiding(); }
-                @Override public void onInputDeviceRemoved(int id) { updateControllerHiding(); }
+                @Override public void onInputDeviceRemoved(int id) {
+                    usedPads.remove(id);
+                    updateControllerHiding();
+                }
                 @Override public void onInputDeviceChanged(int id) { updateControllerHiding(); }
             };
 
@@ -240,9 +244,23 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         updateControllerHiding();
     }
 
-    // A real game controller: a gamepad or joystick that isn't the device's own (virtual) input
-    static boolean controllerConnected() {
+    // The devices that have sent a controller's input (the loader tells: padUsed). A device that only says it is a
+    // gamepad doesn't count: Xiaomi phones keep a system device "uinput-xiaomi" attached for good that reports itself
+    // as one and never sends anything, and the touch controls stayed hidden on them.
+    private final java.util.Set<Integer> usedPads = new java.util.HashSet<>();
+
+    // From the loader (any thread): this device sent input that counts as a controller's
+    @SuppressWarnings("unused")
+    void padUsed(final int deviceId) {
+        runOnUiThread(() -> {
+            if (usedPads.add(deviceId)) updateControllerHiding();
+        });
+    }
+
+    // A game controller in use: a gamepad or joystick that isn't the device's own (virtual) input and has sent input
+    boolean controllerConnected() {
         for (int id : android.view.InputDevice.getDeviceIds()) {
+            if (!usedPads.contains(id)) continue;
             android.view.InputDevice d = android.view.InputDevice.getDevice(id);
             if (d == null || d.isVirtual()) continue;
             int s = d.getSources();
@@ -251,6 +269,20 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
                 return true;
         }
         return false;
+    }
+
+    // A finger on an empty spot while the controls are hidden for a controller: they come back, until a controller
+    // sends input again (the player put it down, or a device sends input and isn't one)
+    @Override
+    public void touchedWhileControllerHidden() {
+        if (usedPads.isEmpty()) return;
+        usedPads.clear();
+        try {
+            nativePadForget();
+        } catch (UnsatisfiedLinkError e) {
+            System.err.println("[controles] el loader no tiene nativePadForget: " + e);
+        }
+        updateControllerHiding();
     }
 
     void updateControllerHiding() {

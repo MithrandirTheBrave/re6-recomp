@@ -1263,8 +1263,8 @@ final class SettingsMenu {
                 tr("The buttons and sticks over the game. Off, only the gear stays, to come back here.", "在游戏画面上显示按键和摇杆。关闭后保留齿轮按钮，可从那里重新打开设置。"),
                 () -> cfg.touchOn ? 1 : 0, v -> cfg.touchOn = v != 0);
         toggle(tr("Hide with a controller", "接上手柄时隐藏"),
-                tr("While a game controller is connected the touch controls are hidden (the gear stays); they come back "
-                        + "when it's disconnected.", "连接实体手柄时自动隐藏触屏按键（保留齿轮按钮），断开后自动恢复。"),
+                tr("Once a game controller is used the touch controls are hidden (the gear stays); they come back when "
+                        + "it's disconnected or you touch an empty spot of the screen.", "使用实体手柄后自动隐藏触屏按键（保留齿轮按钮）；断开手柄或用手指点一下屏幕空白处即可恢复。"),
                 () -> cfg.hideWithController ? 1 : 0, v -> cfg.hideWithController = v != 0);
         toggle(tr("Long press to hide", "长按隐藏"),
                 tr("Hold a finger still on an empty spot for a moment: the touch controls hide (for a cutscene, a "

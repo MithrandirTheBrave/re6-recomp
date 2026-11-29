@@ -28,6 +28,8 @@ final class TouchPad extends View {
         void touchPoint(int action, float x, float y, long timeNs, int width, int height);
         boolean modTouch(int action, int id, float screenX, float screenY);
         void tick();       // la vibración de un botón pulsado
+        // A finger went down on an empty spot while the controls are hidden for a controller (setControllerHidden)
+        void touchedWhileControllerHidden();
         void openMenu();
         void editDone();
         // A control was moved, resized, hidden or reset while editing: saved right away (leaving the editor any other
@@ -396,6 +398,7 @@ final class TouchPad extends View {
                         f.dy = cy(f.ctl) - f.y;
                     }
                 } else if (f.ctl == null) {
+                    if (controllerHidden) host.touchedWhileControllerHidden();
                     // A long press here (the only finger, held still) hides / shows the controls
                     cancelHold();
                     if (cfg.holdToHide && cfg.touchOn && !controllerHidden && e.getPointerCount() == 1) {
