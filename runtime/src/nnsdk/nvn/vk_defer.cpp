@@ -4,6 +4,8 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <sys/prctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -89,15 +91,51 @@ struct Queue {
     size_t d_block = 0, d_offset = 0;
     std::atomic<uint64_t> written{0};
     uint64_t notified = 0;
-    // reader
+    // reader (whoever holds `reading`: the replay thread, or finish for the last few calls)
     size_t r_chunk = 0, r_offset = 0;
     std::atomic<uint64_t> done{0};
+    std::atomic_flag reading = ATOMIC_FLAG_INIT;
     std::mutex m;
     std::condition_variable work, idle;
     bool sleeping = false;
-    std::atomic<bool> waiting{false};  // finish is waiting for the replay to catch up
+    std::atomic<bool> waiting{false};  // finish is waiting for the replay to catch up (spin mode)
+    std::atomic<bool> spin{false};     // <data>/record_spin, read at each start: the replay thread never naps
 };
 Queue Q;
+
+// How the replay thread waits for calls. It makes them three or four times faster than the executor queues them, so it
+// is out of work most of the time. It used to spin on sched_yield for the next one: a whole core busy, more than half
+// of it in the kernel (RE6's Mercenaries on an Odin 2, 5000 draws a frame, 2026-11-29: 43 % user and 54 % kernel). Now
+// it naps kNapNs and takes what has gathered, and finish makes the last few calls itself instead of waking it and
+// waiting (a nap's worth at most). <data>/record_spin: the old way, to compare.
+constexpr long kNapNs = 100'000;
+void nap() {
+    timespec t{0, kNapNs};
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &t, nullptr);
+}
+void relax() {
+#if defined(__aarch64__)
+    __asm__ __volatile__("isb");
+#endif
+}
+
+// Makes the queued calls up to what is written now; with `reading` held
+void drain() {
+    uint64_t done = Q.done.load(std::memory_order_relaxed);
+    const uint64_t until = Q.written.load(std::memory_order_acquire);
+    while (done < until) {
+        Node* n = reinterpret_cast<Node*>(Q.chunks[Q.r_chunk] + Q.r_offset);
+        if (!n->run) {
+            Q.r_chunk++;
+            Q.r_offset = 0;
+            continue;
+        }
+        n->run(n);
+        Q.r_offset += n->size;
+        done++;
+    }
+    Q.done.store(done, std::memory_order_release);
+}
 
 void spin_lock() {
     while (Q.lock.test_and_set(std::memory_order_acquire)) {}
@@ -159,7 +197,7 @@ void push(F&& f) {
     n->run = [](Node* m) { (*reinterpret_cast<L*>(m + 1))(); };
     Q.w_offset += need;
     const uint64_t w = Q.written.fetch_add(1, std::memory_order_release) + 1;
-    if (w - Q.notified >= 48) {
+    if (Q.spin.load(std::memory_order_relaxed) && w - Q.notified >= 48) {  // (napping, the replay thread looks by itself)
         Q.notified = w;
         wake_reader();
     }
@@ -214,31 +252,48 @@ void replay_loop() {
         const cpu_set_t& mine = CPU_COUNT(&fastest) == 1 && CPU_COUNT(&second) >= 2 ? second : fastest;
         if (CPU_COUNT(&mine) > 0) sched_setaffinity(0, sizeof mine, &mine);
     }
+    prctl(PR_SET_TIMERSLACK, 10'000ul);  // (the naps: 100 us, not 100 to 150)
     for (;;) {
-        // Wait for work (spin a little first: the writer is usually just ahead)
+        if (!Q.spin.load(std::memory_order_acquire)) {
+            if (Q.written.load(std::memory_order_acquire) == Q.done.load(std::memory_order_acquire)) {
+                if (Q.cmd.load(std::memory_order_acquire)) {  // being recorded: more calls are coming
+                    nap();
+                    continue;
+                }
+                std::unique_lock g(Q.m);  // nothing being recorded: until the next start
+                Q.sleeping = true;
+                Q.work.wait(g, [&] {
+                    return Q.cmd.load(std::memory_order_acquire) ||
+                           Q.written.load(std::memory_order_acquire) != Q.done.load(std::memory_order_acquire);
+                });
+                Q.sleeping = false;
+                continue;
+            }
+            if (Q.reading.test_and_set(std::memory_order_acquire)) {  // finish is making the last ones
+                nap();
+                continue;
+            }
+            drain();
+            Q.reading.clear(std::memory_order_release);
+            continue;
+        }
+        // Spin mode. Wait for work (spin a little first: the writer is usually just ahead)
         uint64_t done = Q.done.load(std::memory_order_relaxed);
         for (int spin = 0; spin < 200 && Q.written.load(std::memory_order_acquire) == done; spin++) sched_yield();
         if (Q.written.load(std::memory_order_acquire) == done) {
             std::unique_lock g(Q.m);
             Q.sleeping = true;
             Q.idle.notify_all();
-            Q.work.wait(g, [&] { return Q.written.load(std::memory_order_acquire) != Q.done.load(std::memory_order_relaxed); });
+            Q.work.wait(g, [&] {
+                return !Q.spin.load(std::memory_order_acquire) ||
+                       Q.written.load(std::memory_order_acquire) != Q.done.load(std::memory_order_relaxed);
+            });
             Q.sleeping = false;
             continue;
         }
-        const uint64_t until = Q.written.load(std::memory_order_acquire);
-        while (done < until) {
-            Node* n = reinterpret_cast<Node*>(Q.chunks[Q.r_chunk] + Q.r_offset);
-            if (!n->run) {
-                Q.r_chunk++;
-                Q.r_offset = 0;
-                continue;
-            }
-            n->run(n);
-            Q.r_offset += n->size;
-            done++;
-        }
-        Q.done.store(done, std::memory_order_release);
+        while (Q.reading.test_and_set(std::memory_order_acquire)) relax();
+        drain();
+        Q.reading.clear(std::memory_order_release);
         if (Q.waiting.load(std::memory_order_acquire)) {
             std::lock_guard g(Q.m);
             Q.idle.notify_all();
@@ -505,20 +560,36 @@ void install(VkContext& c) {
 
 void start(VkCommandBuffer cmd) {
     if (!g_installed.load() || !R.Draw || NVN_FLAG("no_threaded_record")) return;
+    while (Q.reading.test_and_set(std::memory_order_acquire)) relax();  // (nothing is queued: finish made sure)
     spin_lock();
     Q.w_chunk = Q.w_offset = 0;
     Q.r_chunk = Q.r_offset = 0;
     Q.d_block = Q.d_offset = 0;
-    Q.cmd.store(cmd, std::memory_order_relaxed);
+    Q.spin.store(NVN_FLAG("record_spin"), std::memory_order_release);
+    Q.cmd.store(cmd, std::memory_order_release);
     spin_unlock();
+    Q.reading.clear(std::memory_order_release);
+    wake_reader();  // (asleep since the last finish)
 }
 
 void finish() {
     if (!Q.cmd.load(std::memory_order_relaxed)) return;
     spin_lock();
-    Q.cmd.store(VK_NULL_HANDLE, std::memory_order_relaxed);  // (anything after this goes straight to the driver)
+    Q.cmd.store(VK_NULL_HANDLE, std::memory_order_release);  // (anything after this goes straight to the driver)
     const uint64_t target = Q.written.load(std::memory_order_relaxed);
     spin_unlock();
+    if (!Q.spin.load(std::memory_order_relaxed)) {
+        // The last calls here: the replay thread is at most a nap behind, and waking it would take longer than making
+        // them. If it is in the middle of a batch, that first (it stops at what was written when it began).
+        for (int tries = 0; Q.reading.test_and_set(std::memory_order_acquire); tries++) {
+            if (tries < 4000) relax();
+            else sched_yield();
+        }
+        drain();
+        Q.reading.clear(std::memory_order_release);
+        Q.notified = target;
+        return;
+    }
     wake_reader();
     // Wait for the replay to make every queued call (spin briefly, then sleep on the condition variable)
     for (int spin = 0; spin < 300 && Q.done.load(std::memory_order_acquire) != target; spin++) sched_yield();
