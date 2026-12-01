@@ -258,12 +258,53 @@ bool patch_max_fps(const NnsdkHost& host, const Re6Version& ver) {
     return write_code(main, &jump, 1);
 }
 
+// A fix of the game's (always on): sSound's loader thread reads a stream's next block through a callback the stream
+// keeps (+0x5a0, set by the read's start, 1.0.2 main+0x1683dc0, with the file read and the Opus packet sizes between)
+// while another thread may stop the stream at any time, which clears it (main+0x1687810: +0x5a0, the block sizes...).
+// The caller checks that the stream is still there before each block (+0x8, +0x10), but not this: on the console the
+// three sSound threads share a core and that window is rarely hit; here they run side by side, and a zombie's grab
+// (sounds switching while the SD was busy saving the pipeline cache) crashed it, calling 0 (2026-12-01, pc 0, lr
+// main+0x1685768, thread sSound::LoadThr). Now a cleared callback, before the call or after it (the stream stopped
+// while reading), makes the read fail as a read past the end does: nothing read, 0 returned (the outputs were zeroed
+// at its start), and the caller's own checks end the stream.
+bool patch_sound_read(const NnsdkHost& host, const Re6Version& ver) {
+    auto* main = const_cast<uint8_t*>(host.main_base);
+    const uint32_t kSite = ver.sound_read, kReturn = kSite + 0x288;
+    constexpr uint32_t kBlr = 0xd63f0100, kEpilogue = 0xa9497bfd;  // blr x8; ldp x29, x30, [sp, #0x90]
+    uint32_t w0, w1;
+    memcpy(&w0, main + kSite, 4);
+    memcpy(&w1, main + kReturn, 4);
+    if (w0 != kBlr || w1 != kEpilogue) {
+        printf("[re6] main+%#x is %08x, main+%#x %08x: no sound read guard\n", kSite, w0, kReturn, w1);
+        return false;
+    }
+    const uintptr_t site = reinterpret_cast<uintptr_t>(main) + kSite;
+    uint32_t* t = code_near(host, site);
+    if (!t) return false;
+    const auto at = [&](int i) { return reinterpret_cast<uintptr_t>(t + i); };
+    t[0] = 0xb40000a8;                                   // cbz  x8, 5           (no callback: fail)
+    t[1] = kBlr;                                         // blr  x8              (the game's)
+    t[2] = 0xf942d288;                                   // ldr  x8, [x20, #0x5a0]
+    t[3] = 0xb4000048;                                   // cbz  x8, 5           (stopped while reading: fail)
+    t[4] = branch(at(4), site + 4);                      // b    back
+    t[5] = 0x2a1f03e0;                                   // mov  w0, wzr
+    t[6] = branch(at(6), reinterpret_cast<uintptr_t>(main) + kReturn);  // b the return
+    if (!seal(t, 7)) return false;
+    const Patch jump{kSite, kBlr, branch(site, at(0))};
+    return write_code(main, &jump, 1);
+}
+
 }  // namespace
+
+// For the other patches (re6_cheats.cpp): instructions of ours within a branch of site, writable until sealed
+uint32_t* re6_code_near(const NnsdkHost& host, uintptr_t site) { return code_near(host, site); }
+bool re6_code_seal(uint32_t* t, size_t words) { return seal(t, words); }
 
 void apply_re6_display(const NnsdkHost& host) {
     const Re6Version* ver = re6_version(host);
     if (!ver) return;
     printf("[re6] game version %s\n", ver->name);
+    printf("[re6] sound stream read guard: %s\n", patch_sound_read(host, *ver) ? "on" : "off");
     printf("[re6] frame rates above 60: %s\n", patch_max_fps(host, *ver) ? "yes (the FPS limit sets the game's MaxFps)" : "no");
     // Base resolution in handheld mode (the settings menu, read at start): 720p is the game's; 540p for weak phones; 900p or 1080p without
     // docked mode (the window's textures are already docked-sized, 1920x1080).

@@ -32,6 +32,8 @@ struct Re6Version {
     uint32_t game_man;   // sGameMan (re6_cheats.cpp: Extra Content's clock is in it)
     // re6_cheats.cpp: the one-instruction patches
     uint32_t rapid_fire, no_grab, one_hit;
+    // re6_display.cpp: the sound streams' read callback (blr x8 in the loader thread's read; its return 0x288 on)
+    uint32_t sound_read;
 };
 
 inline constexpr Re6Version kRe6Versions[] = {
@@ -40,13 +42,15 @@ inline constexpr Re6Version kRe6Versions[] = {
      {0x1648e44, 0x1648e48, 0x1648e70, 0x1648e74, 0x1648e88, 0x1648e90},
      {0x34e214, 0x34e23c, 0x34e21c, 0x34e220},
      0x2a5af08, 0x2a5bac0, 0x2a5c670, 0x2a5c638, 0x28e5a00,
-     0x1097134, 0x101f004, 0x970cc8},
+     0x1097134, 0x101f004, 0x970cc8,
+     0x1682a44},
     {"1.0.2", {0x06, 0x1d, 0x2a, 0x06, 0xcd, 0x70, 0x07, 0x85},
      0x16039c0, 0x33296c, 0x1628f70,
      {0x164bb64, 0x164bb68, 0x164bb90, 0x164bb94, 0x164bba8, 0x164bbb0},
      {0x34e604, 0x34e62c, 0x34e60c, 0x34e610},
      0x2a5f018, 0x2a5fbd0, 0x2a60780, 0x2a60748, 0x28e9b10,
-     0x1099d54, 0x1021be4, 0x972808},
+     0x1099d54, 0x1021be4, 0x972808,
+     0x1685764},
 };
 
 // This main's column, or null for a main the port doesn't know.
