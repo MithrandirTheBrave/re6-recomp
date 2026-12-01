@@ -30,8 +30,10 @@
 //   BYE     both ways        u32 reason
 //   PING    both ways, every 10 s: either end gives up on a link that has said nothing for 30 s
 //   REJECT  host -> station  u32 reason
-//   SETTINGS host -> station (after WELCOME) u8 version (1), u8 the host's "more enemies" (1: off, 2..6): the
-//           station plays the host's stages with it while it's in the network. An older build ignores the frame.
+//   SETTINGS host -> station (after WELCOME, and again whenever the host changes them) u8 version (2), u8 the host's
+//           "more enemies" (1: off, 2..6), u8 the host's cheats (one bit each, re6_cheats.cpp): the station plays
+//           with them while it's in the network, and with its own again once out of it. Version 1 had no cheats
+//           byte; an older build reads only what it knows, or ignores the frame.
 //
 // MakeIpv4Address is called by ~6000 of the game's static constructors, before nnMain and nnsdk_attach: it can't
 // depend on anything.
@@ -70,6 +72,9 @@
 namespace nnsdk {
 int re6_enemy_own_setting();          // re6_enemies.cpp: this device's More enemies (1: off)
 void re6_enemy_set_host(int mult);    // the host's, while a station (0: none)
+int re6_cheats_own();                 // re6_cheats.cpp: this device's cheats (a bit each)
+void re6_cheats_set_host(int bits);   // the host's, while a station (-1: none)
+std::string re6_cheats_names(int bits, bool chinese);  // "" when none
 void post_notice(const std::string& english, const std::string& chinese);  // re6_enemies.cpp: a message on screen
 }
 
@@ -796,12 +801,20 @@ void host_serve(int fd, uint64_t generation, uint32_t relay_pair, uint64_t relay
     }
     if (link->version >= kLinkVersion) add32(welcome, link->token);  // (an older station wants it without)
     link->send(kWelcome, welcome);
-    {  // (this host's game settings that the station has to share: re6_enemies.cpp)
-        const int mult = nnsdk::re6_enemy_own_setting();
-        link->send(kSettings, {1, static_cast<uint8_t>(mult)});
-        if (mult > 1) nnsdk::post_notice(std::string("A player joined: they play with your More enemies (x") + std::to_string(mult) + ")",
-                                         std::string("有玩家加入：对方会使用你的多倍敌人设置（×") + std::to_string(mult) + "）");
+    // This host's game settings that the station plays with (re6_enemies.cpp, re6_cheats.cpp): sent now, and again
+    // when they change (checked once a second below)
+    int sent_mult = nnsdk::re6_enemy_own_setting(), sent_cheats = nnsdk::re6_cheats_own();
+    link->send(kSettings, {2, static_cast<uint8_t>(sent_mult), static_cast<uint8_t>(sent_cheats)});
+    if (sent_mult > 1 || sent_cheats) {
+        std::string english = "A player joined: they play with your", chinese = "有玩家加入：对方会使用你的";
+        if (sent_mult > 1) english += " More enemies (x" + std::to_string(sent_mult) + ")",
+                           chinese += "多倍敌人设置（×" + std::to_string(sent_mult) + "）";
+        if (sent_mult > 1 && sent_cheats) english += " and", chinese += "和";
+        if (sent_cheats) english += " cheats (" + nnsdk::re6_cheats_names(sent_cheats, false) + ")",
+                         chinese += "作弊设置（" + nnsdk::re6_cheats_names(sent_cheats, true) + "）";
+        nnsdk::post_notice(english, chinese);
     }
+    int64_t next_settings = now_ms() + 1000;
     printf("[ldn] player %d joined (%u.%u.%u.%u)%s\n", link->node, link->address >> 24, link->address >> 16 & 255,
            link->address >> 8 & 255, link->address & 255, link->version < kLinkVersion ? ", an older build: TCP only" : "");
     broadcast_info();
@@ -810,6 +823,15 @@ void host_serve(int fd, uint64_t generation, uint32_t relay_pair, uint64_t relay
         if (now_ms() - last_ping > kLinkPingMs) {
             link->send(kLinkPing, {});
             last_ping = now_ms();
+        }
+        if (now_ms() >= next_settings) {  // (the host changed its settings in the menu meanwhile: the station follows)
+            next_settings = now_ms() + 1000;
+            const int mult = nnsdk::re6_enemy_own_setting(), cheats = nnsdk::re6_cheats_own();
+            if (mult != sent_mult || cheats != sent_cheats) {
+                sent_mult = mult, sent_cheats = cheats;
+                link->send(kSettings, {2, static_cast<uint8_t>(mult), static_cast<uint8_t>(cheats)});
+                printf("[ldn] settings to player %d: more enemies %d, cheats %#x\n", link->node, mult, cheats);
+            }
         }
         pollfd pf{fd, POLLIN, 0};
         if (poll(&pf, 1, 1000) == 0) {
@@ -939,12 +961,14 @@ void station_run(std::shared_ptr<Link> link, uint64_t generation) {
             signal_change();
         } else if (type == kSettings && p.size() >= 2 && p[0] >= 1) {
             nnsdk::re6_enemy_set_host(p[1]);
+            if (p[0] >= 2 && p.size() >= 3) nnsdk::re6_cheats_set_host(p[2]);  // (an older host: own cheats kept)
         } else if (type == kBye) {
             reason = DisconnectReason_DestroyedByUser;
             break;
         }
     }
-    nnsdk::re6_enemy_set_host(0);  // (out of the network: this device's own setting again)
+    nnsdk::re6_enemy_set_host(0);  // (out of the network: this device's own settings again)
+    nnsdk::re6_cheats_set_host(-1);
     link->close();
     ::close(link->fd);
     std::lock_guard lock(g_mu);
