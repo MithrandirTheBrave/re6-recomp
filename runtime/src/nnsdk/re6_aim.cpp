@@ -272,8 +272,8 @@ void loop() {
 
 // ---- The aim assist (mhr.ini aim_assist = 1 weak, 2 medium, 3 strong; the settings menu's Gameplay > Aim assist) ----
 //
-// Snap, follow and deceleration while aiming, as in later Resident Evils (see re6_aim_sticks). Nothing else changes:
-// only this device's camera and the stick its player gives.
+// Snap and follow while aiming, until the player turns the camera themselves (see re6_aim_sticks). Nothing else
+// changes: only this device's camera.
 // Camera (uCameraCtrl, from sCamera's first viewport on): +0x60 position, +0x80 the point it looks at (centimetres,
 // y up); the angles it turns to: +0x1960 pitch, +0x1964 yaw, radians, yaw = atan2(x, z) and pitch = asin(y) of the
 // view's direction (found by writing each copy: only these turn the view and stay, the others are overwritten).
@@ -291,19 +291,18 @@ Vec unit(Vec a) {
 
 constexpr float kAimHeight = 150.0f, kMaxDistance = 4000.0f;
 constexpr uint32_t kPitch = 0x1960, kYaw = 0x1964;
-constexpr int32_t kPlayerStick = 2000;  // any deliberate push or drag: the player is turning the camera
+constexpr int32_t kPlayerStick = 2000;  // any deliberate push or drag: the player is turning the camera (and takes over)
 constexpr int64_t kSnapNs = 300'000'000;
 constexpr float kLeadS = 0.025f;  // the follow aims this far ahead of the head's movement (about the frame it lags)
 struct Level {
     float cone_deg;     // the snap's reach from the crosshair
     float follow;       // how much of the target's movement the follow keeps up with (1: all of it)
-    float break_deg;    // how far the player moves the crosshair off the head before the follow lets go
-    float body_slow, head_slow;  // the player's stick on an enemy's body, on a head
+    float break_deg;    // below full strength: how far a target may outrun the follow before it lets go
 };
-constexpr Level kLevels[4] = {{0, 0, 0, 1, 1},
-                              {10.0f, 0.50f, 3.0f, 0.85f, 0.75f},
-                              {20.0f, 0.80f, 5.0f, 0.75f, 0.60f},
-                              {35.0f, 1.00f, 8.0f, 0.60f, 0.45f}};
+// (Until 2026-12-01 the player's stick was also slowed on an enemy (85 / 75 / 60 %, on a head 75 / 60 / 45 %) and the
+// follow kept the player's offset until they moved 3 / 5 / 8 degrees off the head: the camera felt heavy when the
+// player aimed themselves. Now any deliberate move of theirs ends it all until ZL is pressed again.)
+constexpr Level kLevels[4] = {{0, 0, 0}, {10.0f, 0.50f, 3.0f}, {20.0f, 0.80f, 5.0f}, {35.0f, 1.00f, 8.0f}};
 
 std::atomic<uint64_t> g_enemy_class{0};
 
@@ -650,10 +649,8 @@ bool alive(uint64_t e) {
 // are the worker's: the game's thread only reads what it left (and the target's own few fields).
 std::atomic<int> g_aim_level{0};         // the strength while ZL is held, else 0
 std::atomic<int64_t> g_aim_seen{0};      // when re6_aim_sticks last ran with ZL held
-std::atomic<uint64_t> g_aim_cam{0};      // the camera then
 std::atomic<uint64_t> g_aim_target{0};   // the enemy being followed, or 0
 std::atomic<uint64_t> g_aim_gone{0};     // a followed enemy the worker no longer finds on the lines
-std::atomic<float> g_aim_slow{1.0f};     // slow_factor, as the worker last found it
 
 // Asked every 4 ms while a target is followed: that it is still an enemy and alive (two reads), and that the worker
 // still finds it on sUnit's lines.
@@ -664,8 +661,7 @@ bool still_there(uint64_t e) {
 
 // ---- What the camera can see (re6_sight.h) ----
 // What the renderer finds of each enemy in front of the camera, at two points: its head and kChestBelow under it. An
-// enemy with both behind something (a wall, a door, a pillar, someone else) is not locked onto, and the player's stick
-// isn't slowed on it; one whose head is hidden but not what is under it is aimed at there (the head would put the
+// enemy with both behind something (a wall, a door, a pillar, someone else) is not locked onto; one whose head is hidden but not what is under it is aimed at there (the head would put the
 // crosshair on the wall). Kept up by the aim's thread (watch_sight) whether or not ZL is held, so that the press finds
 // it ready; an enemy the renderer has said nothing of yet is Unknown (the press waits a moment for it: see
 // re6_aim_sticks).
@@ -937,54 +933,7 @@ bool angles_to(Vec from, Vec to, float& yaw, float& pitch) {
     return true;
 }
 
-// How much to slow the player's aim now (1: not at all): the crosshair on an enemy's body (within ~30 cm of one of
-// its joints), or on its head (within ~18 cm of joint 4).
-float slow_factor(uint64_t cam, const Level& lv) {
-    Vec pos, look;
-    if (!peek(cam + 0x60, &pos, sizeof pos) || !peek(cam + 0x80, &look, sizeof look)) return 1.0f;
-    const Vec f = unit(look - pos);
-    if (!enemy_class()) return 1.0f;
-    float slow = 1.0f;
-    bool on_head = false;
-    const float near_cos = std::cos(20.0f * kPiF / 180.0f);
-    static std::vector<uint8_t> bones;  // (one thread only: aim_worker)
-    each_unit([&](uint64_t e, uint64_t vt) {
-        if (!kind_of(vt).hostile || !alive(e)) return true;
-        Vec head;
-        if (!head_of(e, head)) return true;
-        Vec d = head - pos;
-        float dist = std::sqrt(dot(d, d));
-        if (dist < 50.0f || dist > kMaxDistance || dot(d, f) / dist < near_cos) return true;
-        if (hidden(e)) return true;  // (behind something: the crosshair is on the wall, not on it)
-        if (std::acos(std::fmin(1.0f, dot(d, f) / dist)) < std::atan(18.0f / dist)) {
-            on_head = true;
-            return false;
-        }
-        // Its joints (0xc0 bytes each, the position at +0x50), all in one read; one at a time if that can't be done
-        const Skeleton sk = skeleton_of(e);
-        const uint64_t joints = sk.joints;
-        const uint32_t count = sk.count;
-        if (!joints || count >= 512) return true;
-        bones.resize(size_t{count} * 0xc0);
-        const bool whole = count && peek(joints, bones.data(), bones.size());
-        for (uint32_t k = 0; k < count; ++k) {
-            float w[4];
-            if (whole) memcpy(w, bones.data() + size_t{k} * 0xc0 + 0x50, sizeof w);
-            else if (!peek(joints + k * 0xc0 + 0x50, w, sizeof w)) break;
-            if (w[3] != 1.0f) break;
-            d = Vec{w[0], w[1], w[2]} - pos;
-            dist = std::sqrt(dot(d, d));
-            if (dist > 1.0f && std::acos(std::fmin(1.0f, dot(d, f) / dist)) < std::atan(30.0f / dist)) {
-                slow = std::fmin(slow, lv.body_slow);
-                break;
-            }
-        }
-        return true;
-    });
-    return on_head ? lv.head_slow : slow;
-}
-
-// The aim's own thread. While the aim assist is on, what the camera can see (watch_sight), every 20 ms. While ZL is held (re6_aim_sticks says so), every 8 ms, how much to slow the player's stick and whether the
+// The aim's own thread. While the aim assist is on, what the camera can see (watch_sight), every 20 ms. While ZL is held (re6_aim_sticks says so), every 8 ms, whether the
 // followed enemy is still on the lines (gone after two walks without it: the lines may change under a walk). These
 // walks were on the game's thread, in its frame; asleep 15 ms at a time while nobody aims.
 void aim_worker() {
@@ -1001,13 +950,10 @@ void aim_worker() {
             watch_sight(level() ? screen_camera() : 0);
         }
         if (!aiming) {
-            g_aim_slow.store(1.0f, std::memory_order_relaxed);
             followed = 0;
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
             continue;
         }
-        if (const uint64_t cam = g_aim_cam.load(std::memory_order_relaxed))
-            g_aim_slow.store(slow_factor(cam, kLevels[lv]), std::memory_order_relaxed);
         if (const uint64_t e = g_aim_target.load(std::memory_order_relaxed)) {
             if (e != followed) followed = e, misses = 0;
             bool found = false;
@@ -1031,14 +977,14 @@ void aim_worker() {
 // - Snap: when it goes down, the enemy whose head is nearest the crosshair inside the strength's cone is the target,
 //   and for kSnapNs (the gun coming up, the camera moving to the shoulder) the camera is turned onto its head.
 // - Follow: then the camera is set on the target's head every few ms (a little ahead of its movement, so a swaying
-//   head doesn't leave it behind), plus the player's offset: while the player turns the camera, where they leave the
-//   crosshair relative to the head is kept. Once that offset passes the strength's break_deg (the player moved off
-//   it, or below full strength the target outran it), or the target is gone, the follow ends.
-// - Deceleration: the player's stick is slowed while the crosshair is on an enemy, more on a head (any enemy).
+//   head doesn't leave it behind). Below full strength a target that outruns it by the strength's break_deg, or a
+//   target that is gone, ends the follow.
+// - The player takes over: any deliberate push of the right stick or drag on the screen (kPlayerStick) ends the snap,
+//   the follow and a choice still being made, and nothing more happens until ZL is pressed again.
 // ZL up: all of it stops.
 void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     if (!g_main) return;
-    static bool was_aiming = false, have_prev = false;
+    static bool was_aiming = false, have_prev = false, yielded = false;
     static uint64_t target = 0;
     static int64_t snap_until = 0, next = 0, next_log = 0, choose_until = 0, next_choice = 0;
     static float prev_yaw = 0, prev_pitch = 0, off_yaw = 0, off_pitch = 0, vel_yaw = 0, vel_pitch = 0;
@@ -1062,7 +1008,6 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
     const int64_t t = now_ns();
     const uint64_t cam = screen_camera();
     if (!cam) return;
-    g_aim_cam.store(cam, std::memory_order_relaxed);
     g_aim_seen.store(t, std::memory_order_relaxed);
     g_aim_level.store(lv, std::memory_order_relaxed);
     if (pressed) {
@@ -1071,6 +1016,20 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
         if (target) follow(0);
         choose_until = t + 100'000'000;
         next_choice = 0;
+        yielded = false;
+    }
+    if (yielded) return;
+    if (int64_t{rx} * rx + int64_t{ry} * ry > int64_t{kPlayerStick} * kPlayerStick) {
+        // The player aims themselves: the stick is theirs, untouched, until the next press
+        yielded = true;
+        choose_until = 0;
+        snap_until = 0;
+        g_written = false;  // (the view is the player's now: nothing to learn of what was written)
+        if (target) {
+            printf("[aim] the player took over: off until ZL is pressed again\n");
+            follow(0);
+        }
+        return;
     }
     // The choice, from the press: at once if the renderer has told of the one that would be picked; if not (it has just
     // come into view), again every 8 ms for up to 100 ms, then with what there is. (The gun takes 300 ms to come up.)
@@ -1097,10 +1056,6 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
             }
         }
     }
-    const float slow = g_aim_slow.load(std::memory_order_relaxed);  // (the worker's, at most 8 ms old)
-    const bool player_turns = int64_t{rx} * rx + int64_t{ry} * ry > int64_t{kPlayerStick} * kPlayerStick;
-    // (slowed on an enemy, but not while the player is turning away from the one being followed: letting go is easy)
-    if (slow < 1.0f && !(target && player_turns)) rx = static_cast<int32_t>(rx * slow), ry = static_cast<int32_t>(ry * slow);
     if (!target || t < next) return;
     next = t + 4'000'000;  // every 4 ms at most (the game reads the pad several times a frame)
     Vec pos, head;
@@ -1117,20 +1072,9 @@ void re6_aim_sticks(uint64_t buttons, int32_t& rx, int32_t& ry) {
         vel_yaw = 0.5f * vel_yaw + 0.5f * wrap(yaw - prev_yaw) / dt;
         vel_pitch = 0.5f * vel_pitch + 0.5f * (pitch - prev_pitch) / dt;
     }
-    if (t < snap_until && !player_turns) {  // snap: onto the head
+    if (t < snap_until) {  // snap: onto the head
         steer(cam, yaw, pitch);
         off_yaw = off_pitch = 0;
-    } else if (player_turns) {
-        // The player adjusts: where they put the crosshair (the view itself), relative to the head, is kept from now on
-        snap_until = 0;
-        g_written = false;  // (the view is the player's now: nothing to learn of what was written)
-        float vy, vp;
-        if (view_angles(cam, vy, vp)) off_yaw = wrap(vy - yaw), off_pitch = vp - pitch;
-        if (std::sqrt(off_yaw * off_yaw + off_pitch * off_pitch) > L.break_deg * kPiF / 180.0f) {
-            printf("[aim] follow ends: the crosshair left the target\n");
-            follow(0);
-            return;
-        }
     } else {
         // Follow: the head (plus the player's offset), led by kLeadS of its movement, set each time (no drift). Below
         // full strength the part of the head's movement not kept up with goes into the offset: a fast target gets away
