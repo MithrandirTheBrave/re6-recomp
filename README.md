@@ -122,17 +122,20 @@ Tap the gear. Tabs along the top: **Controls**, **Graphics & Audio**, **Gameplay
   frame-rate cap (up to 144), low-end mode, FPS counter, filters.
 - **Gameplay**:
   - **Aim assist** (off / weak / medium / strong): raising the gun snaps the crosshair to the head of the nearest enemy
-    you can see and follows it; you can still adjust with the stick, and moving well off it lets go. The crosshair also
-    slows on an enemy. An enemy behind a wall, a door or another enemy isn't picked (if only part of it shows, that
+    you can see and follows it. The moment you move the right stick or swipe the screen, the aim is all yours until you
+    raise the gun again. An enemy behind a wall, a door or another enemy isn't picked (if only part of it shows, that
     part is aimed at), and one lying on the floor only when nobody nearer is on their feet. Creatures with no head to
     hit are aimed at a body part taken from the game's own hit data. The strength sets the snap's reach (10° / 20° /
-    35°) and how much it slows.
+    35°) and how closely it follows.
   - **Motion sensor** (Aiming, off by default; 1.0.2): aim by turning and tilting the device. See
     [Motion aiming](#motion-aiming-102).
+  - **Vibration** (off / weak / medium / strong, off by default): the game's own rumble, on the controller in use when
+    it has motors (left and right apart) or on the device itself.
   - **Cheats**: unlimited ammo, rapid fire, one-hit kills, unlimited health, unlimited stamina, enemies can't grab,
     and a clock that doesn't run down in The Mercenaries and the other Extra Content modes (time bonuses still add;
-    leave the stage from the pause menu). Only on this device; turn them off for online play. One-hit kills makes any damage lethal, so a falling body can
-    take out the enemies it brushes and crowds die in a chain.
+    leave the stage from the pause menu). In local play the player who joins plays with the host's cheats and gets
+    their own back on leaving. One-hit kills makes any real hit on an enemy lethal (not on you, your partner or other
+    players), bosses too; one the story still needs alive is kept alive by the game itself.
   - Save export (Switch / Eden).
 - **Controls**: layout, edit layout, aim sensitivity, floating stick, function icons, controller settings.
 - **System**: GPU driver, menu language (English / 简体中文) and colours, performance and debug options.
@@ -170,6 +173,9 @@ If the room isn't found:
   connection" → "Add a host to search" with that address.
 - Ports: UDP 39511 for finding rooms, TCP / UDP 39510 for the room (changeable under "Direct connection").
 
+The player who joins plays with the host's More enemies and cheats (a message says so, and they follow when the host
+changes them); their own come back on leaving.
+
 ---
 
 ## FAQ
@@ -191,7 +197,7 @@ sensitivities above 0 in the game's options ([Motion aiming](#motion-aiming-102)
 - Saves made with 1.0.2 may not load in 1.0.0.
 - Local multiplayer only.
 - With fullscreen fit some 2D menu text is stretched sideways (about 11 % on a 16:10 screen).
-- In-game web pages (e.g. the privacy policy) don't open and are skipped; friends, Nintendo Account and rumble are stubs.
+- In-game web pages (e.g. the privacy policy) don't open and are skipped; friends and Nintendo Account are stubs.
 - Your own mods, Lua scripts and cheat files (Mods & Cheats) haven't been tested much on this game. The release APK has
   no Lua runtime; build with `LUA_LAB=1` for it.
 
