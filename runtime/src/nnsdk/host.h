@@ -34,6 +34,15 @@ struct NnsdkInput {
         int64_t time_ns;
     } motion[kMotionSamples] = {};
     std::atomic<uint64_t> motion_count{0};
+    // The game's vibration for player 1 (nn::hid's vibration targets, hid_vibration.cpp), one sample per 5 ms Update,
+    // the game's own strength (all 0 while Gameplay > Vibration is off): sample i in rumble[i % kRumbleSamples],
+    // rumble_count counts every sample written and goes up after it is. Each sample: bits 0-7 everything together (for
+    // a single motor), 8-15 the left actuator (a controller's left motor), 16-23 the right one (its right motor),
+    // 0..255 for 0..1. The app reads the new ones every 20 ms (GameActivity, nativeRumbleRead), scales them by the
+    // setting's strength and plays them.
+    static constexpr int kRumbleSamples = 512;
+    std::atomic<uint32_t> rumble[kRumbleSamples] = {};
+    std::atomic<uint64_t> rumble_count{0};
 };
 
 // La ventana de Android: se destruye al irse la app a segundo plano (o al apagar la pantalla) y llega otra al volver.

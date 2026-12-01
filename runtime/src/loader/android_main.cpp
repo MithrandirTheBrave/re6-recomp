@@ -807,6 +807,26 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
     g_input.motion_count.store(n + 1, std::memory_order_release);
 }
 
+// The game's vibration samples written since the last call (NnsdkInput::rumble, 5 ms each, oldest first), at most
+// out's length: the newest ones if more have come (the app fell behind). GameActivity's rumble thread is the only reader.
+extern "C" JNIEXPORT jint JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeRumbleRead(JNIEnv* env, jclass,
+                                                                                                   jintArray out) {
+    static uint64_t read = 0;
+    const uint64_t count = g_input.rumble_count.load(std::memory_order_acquire);
+    if (!out || count <= read) {
+        read = count;
+        return 0;
+    }
+    const uint64_t room = static_cast<uint64_t>(std::min<jsize>(env->GetArrayLength(out), NnsdkInput::kRumbleSamples));
+    if (count - read > room) read = count - room;
+    jint buf[NnsdkInput::kRumbleSamples];
+    jint n = 0;
+    for (; read < count; ++read)
+        buf[n++] = static_cast<jint>(g_input.rumble[read % NnsdkInput::kRumbleSamples].load(std::memory_order_relaxed));
+    env->SetIntArrayRegion(out, 0, n, buf);
+    return n;
+}
+
 // Un toque que no es de ningún control, para el panel del HUD: en píxeles de la vista, que mide view_w x view_h
 extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeTouchPoint(
     JNIEnv*, jclass, jint action, jfloat x, jfloat y, jlong time_ns, jint view_w, jint view_h) {

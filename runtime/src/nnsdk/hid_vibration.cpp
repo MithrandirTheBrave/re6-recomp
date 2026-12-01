@@ -1,20 +1,37 @@
-// nn::hid: el grafo de vibración del SDK (VibrationNode y sus derivados). El juego crea los nodos en su propia memoria,
-// muchos dentro de objetos suyos (un VibrationPlayer en +0x40 y su siguiente campo en +0x110, main+0x6f8994c), y los
-// conecta con VibrationNodeConnection: reproductores de .bnvib y escritores de valores sueltos que pasan por
-// mezcladores hasta un VibrationTarget por actuador. Un hilo suyo llama a VibrationNode::Update() cada
-// DefaultVibrationSampleInterval (5 ms, main+0x6f8ba28), y desde el juego se lee de vuelta GetCurrentVibration,
-// IsPlaying y GetCurrentPosition para saber cuánto queda de cada vibración. Por eso el grafo se calcula entero como en
-// el SDK; lo único que no existe es el motor: VibrationTarget no manda el valor a ningún mando.
+// nn::hid: the SDK's vibration graph (VibrationNode and the classes under it), with the layout of the SDK that
+// Resident Evil 6 was built with (its exefs "sdk", read 2026-12-01). The game makes the nodes in its own memory, all
+// from one pool of 0xc0-byte blocks (main 1.0.2 +0x1baab8 sets the size; players +0x163c920, targets +0x1717ffc, the
+// mixer +0x17181c4), and connects them with VibrationNodeConnection: players of .bnvib files and writers of single
+// values, through mixers, to a VibrationTarget per actuator. A thread of its own calls VibrationNode::Update() every
+// DefaultVibrationSampleInterval (5 ms, +0x1717cc0) and the game reads back IsPlaying and the like, so the graph is
+// worked out whole as in the SDK.
 //
-// Las clases tienen la disposición del SDK (0x40, 0x48, 0x50, 0xd0 y 0x38 bytes, vtable con los destructores y
-// OnNextSampleRequired) porque el juego las reserva con esos tamaños. Un solo mutex recursivo guarda todo el grafo: el
-// SDK usa varios, pero aquí nada llama al juego mientras se tiene.
+// The sizes are the SDK's: node and writer 0x40, mixer 0x40 (its mix mode at +0x3c; this SDK has no compressor),
+// target 0x48 (+0x40 handle set, +0x44 the handle), player 0xc0 (+0x39 loaded, +0x3a playing, +0x3b loop, +0x3c the
+// sample playing, +0x40 the next, +0x44 loop start, +0x48 loop end, +0x4c pause between loops, +0x50 the file's
+// VibrationFileInfo, +0x70 the parser's context). (Until 2026-12-01 these were MH Rise's later SDK: a player of 0xd0,
+// written 16 bytes past each of the game's blocks, and a mixer and target 8 bytes bigger.) One recursive mutex guards
+// the whole graph: the SDK has several, but nothing here calls the game while holding it.
+//
+// What the targets end up with goes to the device: player 1's actuators (the handheld or No1, left and right), one
+// sample per Update into NnsdkInput::rumble, as the game's own strength (unscaled; all 0 while the Gameplay > Vibration
+// setting, mhr.ini game_vibration, is off); the app reads them every 20 ms and plays them (GameActivity, which also
+// scales them by the setting's strength): a controller's left motor gets the left actuator and its right motor the
+// right one, a single motor (the device's own) everything together. The game's effects (nativeNXx64/etc/*.vib: 118 made of
+// two timed steps, 31 HD rumble files of 125 ms to 3 s) differ mostly in how their strength moves over time, so every
+// sample is kept: until 2026-12-01 only one value every 20 ms (and only on a change of 10 or more) reached the motor,
+// and every gun felt the same.
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
+#include "nnsdk/host.h"
+#include "nnsdk/ini.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/types.h"
 
@@ -30,6 +47,10 @@ struct VibrationModulation {
 };
 struct VibrationDeviceHandle {
     uint32_t storage;
+};
+struct VibrationDeviceInfo {  // (as in hid.cpp)
+    uint32_t device_type;
+    uint32_t position;
 };
 enum VibrationMixMode : int {
     VibrationMixMode_None = 0,
@@ -68,6 +89,7 @@ class VibrationNode : public detail::ListNode {
 public:
     static void Update();
     VibrationValue GetCurrentVibration() const;
+    bool IsConnectedTo(const VibrationNode* destination) const;
     // Por si el juego borra uno con delete a través de la vtable: la memoria es de su allocator.
     HIDDEN static void operator delete(void* p) { nnsdk::host().game_delete(p); }
 
@@ -94,6 +116,7 @@ public:
     bool Connect(VibrationNode* source, VibrationNode* destination);
     void Disconnect();
     bool IsConnected() const;
+    VibrationNode* GetDestination() const;
     void SetModulation(const VibrationModulation& modulation);
     HIDDEN static void operator delete(void* p) { nnsdk::host().game_delete(p); }
 
@@ -116,8 +139,6 @@ protected:
 
 private:
     int32_t mix_mode_;
-    float compressor_threshold_;  // por encima, la amplitud se divide entre la razón
-    float compressor_ratio_;
 };
 
 class VibrationTarget : public VibrationMixer {
@@ -127,6 +148,7 @@ public:
     void SetVibrationDeviceHandle(const VibrationDeviceHandle& handle);
     void UnsetVibrationDeviceHandle();
     bool IsVibrationDeviceHandleSet() const;
+    void GetVibrationDeviceInfo(VibrationDeviceInfo* out) const;
 
 protected:
     HIDDEN void OnNextSampleRequired(VibrationValue* value, detail::ListNode* inputs) override;
@@ -150,9 +172,10 @@ class VibrationPlayer : public VibrationNode {
 public:
     VibrationPlayer();
     ~VibrationPlayer() override;
-    Result SetVibrationFileAddress(const void* address, size_t size);
-    void UnsetVibrationFileAddress();
-    bool IsPlayable() const;
+    Result Load(const void* address, size_t size);
+    Result SetVibrationFileAddress(const void* address, size_t size) { return Load(address, size); }  // (the later name)
+    void Unload();
+    bool IsLoaded() const;
     VibrationFileInfo GetFileInfo() const;
     void Play();
     void Stop();
@@ -160,6 +183,7 @@ public:
     void SetCurrentPosition(int position);
     int GetCurrentPosition() const;
     void SetLoop(bool loop);
+    bool IsLoop() const;
     void SetLoopStartPosition(int position);
     void SetLoopEndPosition(int position);
     void SetLoopInterval(int interval);
@@ -170,20 +194,16 @@ protected:
 private:
     HIDDEN void Retrieve(VibrationValue* value, int index) const;
 
-    bool playable_;
+    bool loaded_;
     bool playing_;
     bool loop_;
-    int32_t position_;     // muestra que suena ahora
-    int32_t next_;         // la siguiente; negativa durante la pausa entre vueltas del bucle
+    int32_t position_;     // the sample playing now
+    int32_t next_;         // the next; negative during the pause between rounds of the loop
     int32_t loop_start_;
     int32_t loop_end_;
     int32_t loop_interval_;
-    int32_t delay_;        // muestras de silencio al empezar (SetDelayTime, que MH Rise no usa)
-    int32_t delay_left_;
-    float speed_;
-    float speed_acc_;      // muestras por consumir: avanza speed_ en cada Update
     VibrationFileInfo info_;
-    // VibrationFileParserContext: las muestras y cuántas hay; el resto del SDK no se usa.
+    // VibrationFileParserContext: the samples and how many; the rest of the SDK's isn't used.
     const uint8_t* data_;
     [[maybe_unused]] uint32_t reserved_;
     int32_t sample_count_;
@@ -192,10 +212,12 @@ private:
 
 static_assert(sizeof(VibrationNode) == 0x40);
 static_assert(sizeof(VibrationNodeConnection) == 0x38);
-static_assert(sizeof(VibrationMixer) == 0x48);
-static_assert(sizeof(VibrationTarget) == 0x50);
+static_assert(sizeof(VibrationMixer) == 0x40);
+static_assert(sizeof(VibrationTarget) == 0x48);
 static_assert(sizeof(VibrationWriter) == 0x40);
-static_assert(sizeof(VibrationPlayer) == 0xd0);
+static_assert(sizeof(VibrationPlayer) == 0xc0);
+
+void GetVibrationDeviceInfo(VibrationDeviceInfo* out, const VibrationDeviceHandle& handle);  // hid.cpp
 
 }  // namespace nn::hid
 
@@ -290,6 +312,76 @@ Result parse_vibration_file(VibrationFileInfo* info, const uint8_t** data, int32
     return header + info->data_size > size ? kResultTruncatedData : ResultSuccess;
 }
 
+// ---- To the device: player 1's actuators ----
+// What player 1's targets sent in this sample (VibrationTarget::OnNextSampleRequired): each band, the stronger of the
+// left and right actuators, and each side's two bands together. Cleared at the start of every Update, so a target that
+// stops sending (gone, or its handle unset) stops the vibration.
+float g_low = 0, g_high = 0, g_side[2] = {};
+
+// Two bands as one strength: the stronger plus half the other (two at once feel stronger than one), at most 1
+float together(float low, float high) {
+    return std::fmin(1.0f, std::fmax(low, high) + 0.5f * std::fmin(low, high));
+}
+
+// A handle (hid.cpp make_handle: type | npad id << 8 | actuator << 16) of player 1: No1 or the handheld
+bool player1(uint32_t handle) {
+    const uint32_t id = handle >> 8 & 0xFF;
+    return id == 0 || id == 0x20;
+}
+
+int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// The setting (mhr.ini game_vibration: 0 off, 1 weak, 2 medium, 3 strong), read at most once a second
+int vibration_level() {
+    static int level = 0;
+    static int64_t next = 0;
+    const int64_t now = now_ms();
+    if (now >= next) {
+        next = now + 1000;
+        const int v = static_cast<int>(nnsdk::ini::number("game_vibration"));
+        level = v >= 1 && v <= 3 ? v : 0;
+    }
+    return level;
+}
+
+// This sample for the app (NnsdkInput::rumble), each as the game's strength 0..1 in 0..255: everything together, the
+// left side, the right side. (The game's amplitudes are the Joy-Con's: its gun effects peak at 0.2 to 0.4 before the
+// mixer's gain of 0.8, and fade out slowly; how much to raise them, and where the faint tail is cut, is the app's,
+// per kind of motor.) Every 10 s while on, the strongest and how much of the time it vibrated go to the log.
+void publish(int level) {
+    NnsdkInput* in = nnsdk::host().input;
+    if (!in) return;
+    auto byte = [&](float a) -> uint32_t {
+        if (!level || a <= 0.0f) return 0;
+        return static_cast<uint32_t>(std::lround(std::fmin(255.0f, a * 255.0f)));
+    };
+    const float both = together(g_low, g_high);
+    const uint32_t sample = byte(both) | byte(g_side[0]) << 8 | byte(g_side[1]) << 16;
+    const uint64_t n = in->rumble_count.load(std::memory_order_relaxed);
+    in->rumble[n % NnsdkInput::kRumbleSamples].store(sample, std::memory_order_relaxed);
+    in->rumble_count.store(n + 1, std::memory_order_release);
+    static float peak = 0;
+    static int samples = 0, on = 0;
+    static int64_t next_log = 0;
+    if (!level) return;
+    peak = std::fmax(peak, both);
+    samples++;
+    if ((sample & 0xFF) >= 12) on++;
+    const int64_t now = now_ms();
+    if (now >= next_log) {
+        if (next_log && on) {
+            printf("[vibration] last 10 s: strongest %.2f, vibrating %d%% of the time (level %d)\n", peak,
+                   samples ? on * 100 / samples : 0, level);
+            fflush(stdout);
+        }
+        next_log = now + 10000;
+        peak = 0, samples = on = 0;
+    }
+}
+
 }  // namespace
 
 namespace nn::hid {
@@ -332,12 +424,23 @@ void VibrationNode::SyncSampleNumber() {
     sample_ = g_sample;
 }
 
+// Whether a connection from this node reaches destination
+bool VibrationNode::IsConnectedTo(const VibrationNode* destination) const {
+    std::lock_guard lock(graph_mutex());
+    if (!destination) return false;
+    for (const detail::ListNode* n = destination->inputs_.next; n != &destination->inputs_; n = n->next)
+        if (static_cast<const VibrationNodeConnection*>(n)->source_ == this) return true;
+    return false;
+}
+
 void VibrationNode::Update() {
+    const int level = vibration_level();  // (outside the lock: it may read the settings file)
     std::lock_guard lock(graph_mutex());
     ++g_sample;
+    g_low = g_high = g_side[0] = g_side[1] = 0.0f;
     detail::ListNode& head = all_nodes();
     for (detail::ListNode* n = head.next; n != &head; n = n->next) static_cast<VibrationNode*>(n)->SyncSampleNumber();
-    // Aquí el SDK manda a los mandos lo que dejaron los VibrationTarget: la Flip no tiene dónde.
+    publish(level);  // (where the SDK sends the targets' values to the controllers)
 }
 
 // --- VibrationNodeConnection ---
@@ -372,6 +475,8 @@ bool VibrationNodeConnection::IsConnected() const {
     return destination_ != nullptr;
 }
 
+VibrationNode* VibrationNodeConnection::GetDestination() const { return destination_; }
+
 void VibrationNodeConnection::SetModulation(const VibrationModulation& modulation) {
     std::lock_guard lock(graph_mutex());
     modulation_ = modulation;
@@ -379,8 +484,7 @@ void VibrationNodeConnection::SetModulation(const VibrationModulation& modulatio
 
 // --- VibrationMixer ---
 
-VibrationMixer::VibrationMixer()
-    : mix_mode_(VibrationMixMode_MaxAmplitudePerSubband), compressor_threshold_(0.0f), compressor_ratio_(1.0f) {}
+VibrationMixer::VibrationMixer() : mix_mode_(VibrationMixMode_MaxAmplitudePerSubband) {}
 VibrationMixer::~VibrationMixer() = default;
 
 void VibrationMixer::SetMixMode(const VibrationMixMode& mode) {
@@ -389,7 +493,7 @@ void VibrationMixer::SetMixMode(const VibrationMixMode& mode) {
 }
 
 // Cada entrada es el valor actual de su fuente con la modulación de la conexión (ganancia en la amplitud, tono en la
-// frecuencia); luego el compresor, que nunca deja pasar de la razón máxima del SDK (60: por encima, se corta en seco).
+// frecuencia). (This SDK's mixer has no compressor.)
 void VibrationMixer::OnNextSampleRequired(VibrationValue* value, detail::ListNode* inputs) {
     std::lock_guard lock(graph_mutex());
     *value = kSilence;
@@ -422,13 +526,6 @@ void VibrationMixer::OnNextSampleRequired(VibrationValue* value, detail::ListNod
         if (value->amplitude_low > 0.0f) value->frequency_low = weighted_low / value->amplitude_low;
         if (value->amplitude_high > 0.0f) value->frequency_high = weighted_high / value->amplitude_high;
     }
-    auto compress = [this](float amplitude) {
-        if (amplitude < compressor_threshold_) return amplitude;
-        if (compressor_ratio_ >= 60.0f) return compressor_threshold_;
-        return compressor_threshold_ + (amplitude - compressor_threshold_) / compressor_ratio_;
-    };
-    value->amplitude_low = compress(value->amplitude_low);
-    value->amplitude_high = compress(value->amplitude_high);
 }
 
 // --- VibrationTarget: el mezclador final de un actuador ---
@@ -442,7 +539,8 @@ void VibrationTarget::SetVibrationDeviceHandle(const VibrationDeviceHandle& hand
     handle_ = handle;
 }
 
-// El SDK manda antes un valor de silencio al actuador para que no se quede vibrando; aquí no hay actuador.
+// The SDK first sends silence to the actuator so it doesn't keep vibrating: here, a target that stops sending is
+// silence from the next Update on (g_low and g_high are cleared each time).
 void VibrationTarget::UnsetVibrationDeviceHandle() {
     std::lock_guard lock(graph_mutex());
     handle_set_ = false;
@@ -454,10 +552,25 @@ bool VibrationTarget::IsVibrationDeviceHandleSet() const {
     return handle_set_;
 }
 
-// Sin handle conserva el último valor, como el SDK. Con handle mezcla; el SDK además lo encola para el mando.
+// The actuator's kind and side (hid.cpp), zeros without a handle
+void VibrationTarget::GetVibrationDeviceInfo(VibrationDeviceInfo* out) const {
+    std::lock_guard lock(graph_mutex());
+    if (handle_set_) nn::hid::GetVibrationDeviceInfo(out, handle_);
+    else *out = {};
+}
+
+// Without a handle it keeps its last value, as the SDK. With one it mixes, and the value goes to the actuator: player
+// 1's to the device (Update, publish).
 void VibrationTarget::OnNextSampleRequired(VibrationValue* value, detail::ListNode* inputs) {
     std::lock_guard lock(graph_mutex());
-    if (handle_set_) VibrationMixer::OnNextSampleRequired(value, inputs);
+    if (!handle_set_) return;
+    VibrationMixer::OnNextSampleRequired(value, inputs);
+    if (player1(handle_.storage)) {
+        g_low = std::fmax(g_low, value->amplitude_low);
+        g_high = std::fmax(g_high, value->amplitude_high);
+        const uint32_t side = handle_.storage >> 16 & 0xFF;  // (hid.cpp: 0 left, 1 right)
+        if (side <= 1) g_side[side] = std::fmax(g_side[side], together(value->amplitude_low, value->amplitude_high));
+    }
 }
 
 // --- VibrationWriter: el valor que escribe el juego, tal cual ---
@@ -467,20 +580,20 @@ VibrationWriter::~VibrationWriter() = default;
 void VibrationWriter::Write(const VibrationValue& value) { SetCurrentVibration(value); }
 void VibrationWriter::OnNextSampleRequired(VibrationValue*, detail::ListNode*) {}
 
-// --- VibrationPlayer: reproduce un .bnvib a una muestra por Update ---
+// --- VibrationPlayer: plays a .bnvib, one sample per Update (this SDK's: no delay, no speed) ---
 
 VibrationPlayer::VibrationPlayer()
-    : playable_(false), playing_(false), loop_(false), position_(0), next_(0), loop_start_(0), loop_end_(0),
-      loop_interval_(0), delay_(0), delay_left_(0), speed_(1.0f), speed_acc_(0.0f), info_{}, data_(nullptr),
-      reserved_(0), sample_count_(0), parser_reserved_{} {}
+    : loaded_(false), playing_(false), loop_(false), position_(0), next_(0), loop_start_(0), loop_end_(0),
+      loop_interval_(0), info_{}, data_(nullptr), reserved_(0), sample_count_(0), parser_reserved_{} {}
 VibrationPlayer::~VibrationPlayer() = default;
 
-Result VibrationPlayer::SetVibrationFileAddress(const void* address, size_t size) {
+// As the SDK: not loaded while it parses; then loaded and stopped at 0, with the file's loop, and silent.
+Result VibrationPlayer::Load(const void* address, size_t size) {
     std::lock_guard lock(graph_mutex());
-    playable_ = false;
+    loaded_ = false;
     Result r = parse_vibration_file(&info_, &data_, &sample_count_, static_cast<const uint8_t*>(address), size);
     if (r.value) return r;
-    playable_ = true;
+    loaded_ = true;
     playing_ = false;
     position_ = next_ = 0;
     loop_ = info_.is_loop != 0;
@@ -491,13 +604,10 @@ Result VibrationPlayer::SetVibrationFileAddress(const void* address, size_t size
     return ResultSuccess;
 }
 
-void VibrationPlayer::UnsetVibrationFileAddress() {
-    std::lock_guard lock(graph_mutex());
-    playable_ = false;
-}
-
-bool VibrationPlayer::IsPlayable() const { return playable_; }
+void VibrationPlayer::Unload() { loaded_ = false; }
+bool VibrationPlayer::IsLoaded() const { return loaded_; }
 bool VibrationPlayer::IsPlaying() const { return playing_; }
+bool VibrationPlayer::IsLoop() const { return loop_; }
 int VibrationPlayer::GetCurrentPosition() const { return position_; }
 
 VibrationFileInfo VibrationPlayer::GetFileInfo() const {
@@ -507,25 +617,21 @@ VibrationFileInfo VibrationPlayer::GetFileInfo() const {
 
 void VibrationPlayer::Play() {
     std::lock_guard lock(graph_mutex());
-    if (!playable_) return;
-    playing_ = true;
-    delay_left_ = delay_;
-    speed_acc_ = 1.0f;
+    if (loaded_) playing_ = true;
 }
 
-// Se queda en la muestra siguiente: Play() sigue desde ahí (main+0x6f89c84 guarda la posición y la restaura).
+// It stays at the next sample: Play() goes on from there.
 void VibrationPlayer::Stop() {
     std::lock_guard lock(graph_mutex());
-    if (!playable_) return;
+    if (!loaded_) return;
     position_ = next_;
     playing_ = false;
     SetCurrentVibration(kSilence);
 }
 
 void VibrationPlayer::SetCurrentPosition(int position) {
-    if (position < 0) return;  // el SDK aborta
     std::lock_guard lock(graph_mutex());
-    if (!playable_) return;
+    if (!loaded_) return;
     position_ = next_ = position;
     if (!playing_) return;
     VibrationValue value;
@@ -535,26 +641,26 @@ void VibrationPlayer::SetCurrentPosition(int position) {
 
 void VibrationPlayer::SetLoop(bool loop) {
     std::lock_guard lock(graph_mutex());
-    if (playable_) loop_ = loop;
+    if (loaded_) loop_ = loop;
 }
 
 void VibrationPlayer::SetLoopStartPosition(int position) {
     std::lock_guard lock(graph_mutex());
-    if (playable_ && position >= 0) loop_start_ = position;
+    if (loaded_ && position >= 0) loop_start_ = position;
 }
 
 void VibrationPlayer::SetLoopEndPosition(int position) {
     std::lock_guard lock(graph_mutex());
-    if (playable_ && position >= 0) loop_end_ = position;
+    if (loaded_ && position >= 0) loop_end_ = position;
 }
 
 void VibrationPlayer::SetLoopInterval(int interval) {
     std::lock_guard lock(graph_mutex());
-    if (playable_ && interval >= 0) loop_interval_ = interval;
+    if (loaded_ && interval >= 0) loop_interval_ = interval;
 }
 
-// Muestra de 4 bytes: amplitud baja, frecuencia baja, amplitud alta, frecuencia alta. Amplitud en 1/255; frecuencia
-// con 3 bits de octava (10 Hz << n) y 5 de semitono fino (2^(k/32)).
+// A 4-byte sample: low amplitude, low frequency, high amplitude, high frequency. Amplitude in 1/255; frequency with 3
+// bits of octave (10 Hz << n) and 5 of fine semitone (2^(k/32)).
 void VibrationPlayer::Retrieve(VibrationValue* value, int index) const {
     if (!data_ || index < 0 || index >= sample_count_) {
         *value = kSilence;
@@ -565,42 +671,28 @@ void VibrationPlayer::Retrieve(VibrationValue* value, int index) const {
     *value = {s[0] / 255.0f, frequency(s[1]), s[2] / 255.0f, frequency(s[3])};
 }
 
-// La misma máquina que el SDK: la espera inicial, luego tantas muestras como diga la velocidad acumulada; con bucle,
-// al llegar al fin salta al inicio o, si hay pausa, a -pausa para contar muestras de silencio hasta volver a 0; sin
-// bucle, al acabar para y vuelve a la posición 0.
+// The SDK's (sdk +0x242d80): with a loop, past its end (or past the pause) the next sample is -pause (counting silent
+// samples up to 0) or the loop's start; at 0 after a pause, the loop's start. Without one, at the end it stops and goes
+// back to 0. Then, while playing, the next sample (silence outside the file) and one on.
 void VibrationPlayer::OnNextSampleRequired(VibrationValue* value, detail::ListNode*) {
     std::lock_guard lock(graph_mutex());
-    if (!playable_) {
+    if (!loaded_) {
         *value = kSilence;
         return;
     }
-    if (delay_left_ > 0) {
+    if (!playing_) return;
+    if (loop_) {
+        if (next_ < -loop_interval_ || next_ >= loop_end_) next_ = loop_interval_ >= 1 ? -loop_interval_ : loop_start_;
+    } else if (next_ >= info_.sample_length) {
+        position_ = next_ = 0;
+        playing_ = false;
         *value = kSilence;
-        delay_left_--;
         return;
     }
-    float acc = speed_acc_;
-    while (acc >= 1.0f) {
-        if (playing_) {
-            int next = next_;
-            if (loop_) {
-                if (next < -loop_interval_ || next >= loop_end_)
-                    next = next_ = loop_interval_ >= 1 ? -loop_interval_ : loop_start_;
-            } else if (next >= info_.sample_length) {
-                position_ = next_ = 0;
-                playing_ = false;
-                *value = kSilence;
-                return;
-            }
-            if (position_ < 0 && next == 0) next = next_ = loop_start_;
-            Retrieve(value, next);
-            position_ = next_;
-            next_ = position_ + 1;
-        }
-        acc -= 1.0f;
-        speed_acc_ = acc;
-    }
-    speed_acc_ = acc + speed_;
+    if (position_ < 0 && next_ == 0) next_ = loop_start_;
+    Retrieve(value, next_);
+    position_ = next_;
+    next_ = position_ + 1;
 }
 
 }  // namespace nn::hid
