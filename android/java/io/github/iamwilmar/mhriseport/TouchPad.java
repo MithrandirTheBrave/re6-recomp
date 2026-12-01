@@ -272,9 +272,13 @@ final class TouchPad extends View {
     // Controls.hideWithController) or by a long press on an empty spot (Controls.holdToHide). The settings button stays.
     private boolean controllerHidden, userHidden;
 
+    // Back from a controller (unplugged, or a touch on an empty spot): the controls show, whatever a long press did
+    // before (a finger held on the screen while the controller was in use used to leave them hidden by hold, and after
+    // unplugging only another long press brought them back)
     void setControllerHidden(boolean hidden) {
         if (hidden == controllerHidden) return;
         controllerHidden = hidden;
+        if (!hidden) userHidden = false;
         releaseAll();
         invalidate();
     }
@@ -398,10 +402,12 @@ final class TouchPad extends View {
                         f.dy = cy(f.ctl) - f.y;
                     }
                 } else if (f.ctl == null) {
-                    if (controllerHidden) host.touchedWhileControllerHidden();
-                    // A long press here (the only finger, held still) hides / shows the controls
+                    final boolean wasHidden = controllerHidden;
+                    if (wasHidden) host.touchedWhileControllerHidden();
+                    // A long press here (the only finger, held still) hides / shows the controls; not the touch that
+                    // has just brought them back from a controller
                     cancelHold();
-                    if (cfg.holdToHide && cfg.touchOn && !controllerHidden && e.getPointerCount() == 1) {
+                    if (cfg.holdToHide && cfg.touchOn && !wasHidden && !controllerHidden && e.getPointerCount() == 1) {
                         holdFinger = f.id;
                         postDelayed(holdHide, 750);
                     }

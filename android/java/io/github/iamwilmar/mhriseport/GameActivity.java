@@ -36,6 +36,10 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     static native void nativePadForget();
     static native void nativeTextAnswer(int serial, String text);
     static native void nativeTurbo(boolean on);
+    // The game's vibration samples since the last call (5 ms each, oldest first; at most out.length): bits 0-7
+    // everything together, 8-15 the left actuator, 16-23 the right one, 0..255 for the game's 0..1 (unscaled; all 0
+    // while Gameplay → Vibration is off)
+    static native int nativeRumbleRead(int[] out);
     // A motion sample (Motion.java): the gyroscope in rad/s and the acceleration in m/s², in the screen's axes
     static native void nativeMotion(float gx, float gy, float gz, float ax, float ay, float az, long timeNs);
     // Load after the NativeActivity has configured the game paths and driver environment.
@@ -166,9 +170,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         }
         aimLevel = level;
         aimLevelRead = android.os.SystemClock.uptimeMillis();
-        String[] names = {"关", "弱", "中", "强"};
-        final String msg = level == 0 ? "辅助瞄准：关" : "辅助瞄准：开（" + names[level] + "）";
-        runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
+        // (no message: the button's own look shows on or off)
     }
 
     public void toggleModUi() {
@@ -247,7 +249,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     // The devices that have sent a controller's input (the loader tells: padUsed). A device that only says it is a
     // gamepad doesn't count: Xiaomi phones keep a system device "uinput-xiaomi" attached for good that reports itself
     // as one and never sends anything, and the touch controls stayed hidden on them.
-    private final java.util.Set<Integer> usedPads = new java.util.HashSet<>();
+    private final java.util.Set<Integer> usedPads = java.util.concurrent.ConcurrentHashMap.newKeySet();  // (the rumble thread reads it too)
 
     // From the loader (any thread): this device sent input that counts as a controller's
     @SuppressWarnings("unused")
@@ -415,6 +417,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         RuntimeLifecycle.update(true, false);
         if (modUi != null) modUi.onResume();
         if (motion != null) motion.start();
+        startRumble();
         applyTurbo(true);
         writeRefreshMax();
         holdLanLock(true);
@@ -493,6 +496,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     protected void onPause() {
         if (modUi != null) modUi.onPause();
         if (motion != null) motion.stop();
+        stopRumble();
         applyTurbo(false);
         if (pad != null) pad.releaseAll();  // (un dedo que se queda en un botón al irse la app no lo deja pulsado)
         if (controls != null) controls.saveNow();  // (the app may not come back: swiped away from recents, killed for memory)
@@ -636,6 +640,246 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         try {
             nativeTouchPoint(action, x, y, timeNs, width, height);
         } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    // ---- The game's vibration (Gameplay → Vibration, hid_vibration.cpp) ----
+    // While the game is in front, every 20 ms: the samples the game made since (5 ms each, nativeRumbleRead). The shape
+    // of each effect over time (a pistol's short kick, a shotgun's longer shove) is what tells them apart, so:
+    // - The device's own motor plays them as a waveform in 10 ms steps that ends holding the last strength a little
+    //   (kHoldMs) until the next one replaces it; cancelled when they go quiet. About 20-30 ms late.
+    // - A controller gets far fewer commands: every one is a Bluetooth report, and Android's Bluetooth stack queues
+    //   them all (a DualSense fed 10 ms steps, ~150 reports a second, fell seconds behind: one shot kept it shaking).
+    //   At most one every kPadMs, with the strongest of the samples since, only when it changed (kPadChange) or to
+    //   renew it (kPadRenewMs, a one-shot of kPadShotMs), and a stop as soon as it goes quiet. Its left motor gets the
+    //   game's left actuator, its right motor the right one; a controller with one motor, both.
+    // Strength (strength()): each setting has a range, from a floor (a controller's motor barely moves under it) to a
+    // ceiling, and the game's strength is placed in it in proportion, up to kFull (a strong gun effect, 0.35 of the
+    // game's 0..1) at the ceiling: weak / medium / strong are about 1 : 1.6 : 2.3 and nothing is ever pushed to the
+    // top. (The earlier gains raised a gun to the top on every setting: medium and strong felt alike, and weak still
+    // numbed the hands with a machine gun on a controller. 2026-12-01: about 45 % less than those.) The game's effects fade out slowly at a strength no one notices on a Switch; raised,
+    // that tail made each shot last too long, so under kGate it is cut. A motor without strength control is on for
+    // the strong steps only (a weak one would come out at full force).
+    private Thread rumbleThread;
+    private volatile boolean rumbleRun;
+    private static final int kStepMs = 10, kHoldMs = 40;
+    private static final int kPadMs = 40, kPadChange = 12, kPadRenewMs = 80, kPadShotMs = 130;
+    private static final int kGate = 14;  // (of the game's 0..255: 0.055)
+    private static final int kFull = 90;
+    private static final float[] kDeviceFloor = {0f, 0f, 0f, 0f}, kDeviceCeiling = {0f, 0.30f, 0.50f, 0.75f};
+    private static final float[] kPadFloor = {0f, 0.10f, 0.15f, 0.20f}, kPadCeiling = {0f, 0.30f, 0.48f, 0.70f};
+
+    private void startRumble() {
+        if (rumbleThread != null) return;
+        rumbleRun = true;
+        rumbleThread = new Thread(this::rumbleLoop, "Rumble");
+        rumbleThread.setDaemon(true);
+        rumbleThread.start();
+    }
+
+    private void stopRumble() {
+        rumbleRun = false;
+        Thread t = rumbleThread;
+        rumbleThread = null;
+        if (t != null) t.interrupt();
+    }
+
+    // Where it goes: a controller's motors, or the device's vibrator
+    private static final class Motor {
+        final Vibrator one;                    // (the device's, or a controller's before Android 12)
+        final android.os.VibratorManager all;  // (a controller's, Android 12 and up)
+        final int[] ids;                       // its motors (two: left, then right)
+        final int key;
+        final boolean strength;
+
+        Motor(Vibrator one, android.os.VibratorManager all, int key) {
+            this.one = one;
+            this.all = all;
+            this.key = key;
+            this.ids = all != null ? all.getVibratorIds() : new int[0];
+            this.strength = all != null ? all.getVibrator(ids[0]).hasAmplitudeControl() : one.hasAmplitudeControl();
+        }
+
+        boolean twoMotors() { return all != null && ids.length >= 2; }
+
+        boolean controller() { return key != -1; }
+
+        // The device's own motor: a waveform
+        void play(long[] timings, int[] amplitudes) {
+            one.vibrate(VibrationEffect.createWaveform(timings, amplitudes, -1));
+        }
+
+        // A controller: one one-shot per motor (left and right, or both together on a single one)
+        void shot(int ms, int both, int left, int right) {
+            if (all == null) {
+                one.vibrate(VibrationEffect.createOneShot(ms, both));
+            } else if (!twoMotors()) {
+                all.vibrate(android.os.CombinedVibration.createParallel(VibrationEffect.createOneShot(ms, both)));
+            } else if (left == 0 && right == 0) {
+                all.cancel();
+            } else {
+                android.os.CombinedVibration.ParallelCombination c = android.os.CombinedVibration.startParallel();
+                if (left > 0) c.addVibrator(ids[0], VibrationEffect.createOneShot(ms, left));
+                if (right > 0) c.addVibrator(ids[1], VibrationEffect.createOneShot(ms, right));
+                all.vibrate(c.combine());
+            }
+        }
+
+        void stop() {
+            if (all != null) all.cancel();
+            else one.cancel();
+        }
+    }
+
+    private Motor rumbleMotor() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            if (!usedPads.contains(id)) continue;
+            android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+            if (d == null || d.isVirtual()) continue;
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                android.os.VibratorManager m = d.getVibratorManager();
+                if (m.getVibratorIds().length > 0) return new Motor(null, m, id);
+            } else {
+                Vibrator v = d.getVibrator();
+                if (v != null && v.hasVibrator()) return new Motor(v, null, id);
+            }
+        }
+        return vibrator != null && vibrator.hasVibrator() ? new Motor(vibrator, null, -1) : null;
+    }
+
+    // The setting's strength (mhr.ini game_vibration: 1 weak, 2 medium, 3 strong), 0 off
+    private int rumbleLevel() {
+        File folder = SettingsMenu.gameFolder(this);
+        if (folder == null) return 0;
+        try {
+            String v = new Ini(folder).get("game_vibration");
+            int n = v == null ? 0 : Integer.parseInt(v.trim());
+            return n >= 1 && n <= 3 ? n : 0;
+        } catch (RuntimeException e) {
+            return 0;
+        }
+    }
+
+    // A strength for this motor (0..255) from the game's (0..255): cut under kGate, else placed between the setting's
+    // floor and ceiling for this kind of motor; full or off for a motor without strength control
+    private static int strength(Motor m, int level, int game) {
+        if (game < kGate || level <= 0 || level > 3) return 0;
+        boolean pad = m.controller();
+        float lo = (pad ? kPadFloor : kDeviceFloor)[level], hi = (pad ? kPadCeiling : kDeviceCeiling)[level];
+        float v = lo + (hi - lo) * Math.min(1f, game / (float) kFull);
+        int out = Math.max(1, Math.min(255, Math.round(v * 255f)));
+        if (m.strength) return out;
+        return out >= 60 ? 255 : 0;
+    }
+
+    private void rumbleLoop() {
+        Motor motor = null;
+        long motorAt = 0, lastSamples = 0, levelAt = 0;
+        boolean playing = false;
+        int level = 0;
+        final int[] got = new int[128];
+        int padBoth = 0, padLeft = 0, padRight = 0, sentBoth = 0, sentLeft = 0, sentRight = 0;
+        long padSent = 0;
+        try {
+            while (rumbleRun) {
+                Thread.sleep(20);
+                int n = nativeRumbleRead(got);
+                long now = android.os.SystemClock.uptimeMillis();
+                if (n == 0) {  // (the game isn't sending: paused, or loading)
+                    if (playing && now - lastSamples > kHoldMs && motor != null) {
+                        motor.stop();
+                        playing = false;
+                    }
+                    continue;
+                }
+                lastSamples = now;
+                boolean any = false;
+                for (int k = 0; k < n && !any; k++)
+                    any = (got[k] & 0xFF) >= kGate || (got[k] >> 8 & 0xFF) >= kGate || (got[k] >> 16 & 0xFF) >= kGate;
+                if (!any) {
+                    if (playing && motor != null) motor.stop();
+                    playing = false;
+                    padBoth = padLeft = padRight = 0;
+                    continue;
+                }
+                if (now - levelAt > 1000) {  // (the setting, once a second: it changes from the menu while playing)
+                    level = rumbleLevel();
+                    levelAt = now;
+                }
+                if (motor == null || now - motorAt > 1000) {  // (the controller in use, again once a second)
+                    Motor m = rumbleMotor();
+                    if (motor != null && playing && (m == null || m.key != motor.key)) motor.stop();
+                    motor = m;
+                    motorAt = now;
+                    padBoth = padLeft = padRight = 0;
+                    if (motor == null) continue;
+                }
+                if (motor.controller()) {
+                    for (int k = 0; k < n; k++) {  // (the strongest since the last command)
+                        padBoth = Math.max(padBoth, got[k] & 0xFF);
+                        padLeft = Math.max(padLeft, got[k] >> 8 & 0xFF);
+                        padRight = Math.max(padRight, got[k] >> 16 & 0xFF);
+                    }
+                    if (now - padSent < kPadMs) continue;
+                    int b = strength(motor, level, padBoth), l = strength(motor, level, padLeft),
+                        r = strength(motor, level, padRight);
+                    padBoth = padLeft = padRight = 0;
+                    if (b == 0 && l == 0 && r == 0) {
+                        if (playing) motor.stop();
+                        playing = false;
+                        continue;
+                    }
+                    boolean changed = Math.abs(b - sentBoth) >= kPadChange || Math.abs(l - sentLeft) >= kPadChange
+                            || Math.abs(r - sentRight) >= kPadChange;
+                    if (playing && !changed && now - padSent < kPadRenewMs) continue;
+                    try {
+                        motor.shot(kPadShotMs, b, l, r);
+                        playing = true;
+                        sentBoth = b;
+                        sentLeft = l;
+                        sentRight = r;
+                        padSent = now;
+                    } catch (RuntimeException e) {  // (the controller went meanwhile: look again next time)
+                        motor = null;
+                        playing = false;
+                    }
+                    continue;
+                }
+                // The device's own: 10 ms steps (the stronger of each two samples), then the last one held for kHoldMs
+                int steps = (n + 1) / 2;
+                long[] timings = new long[steps + 1];
+                int[] amps = new int[steps + 1];
+                boolean on = false;
+                for (int k = 0; k < steps; k++) {
+                    int a = got[2 * k] & 0xFF, c = 2 * k + 1 < n ? got[2 * k + 1] & 0xFF : a;
+                    amps[k] = strength(motor, level, Math.max(a, c));
+                    on |= amps[k] > 0;
+                    timings[k] = kStepMs;
+                }
+                timings[steps] = kHoldMs;
+                amps[steps] = amps[steps - 1];
+                if (!on) {
+                    if (playing) motor.stop();
+                    playing = false;
+                    continue;
+                }
+                try {
+                    motor.play(timings, amps);
+                    playing = true;
+                } catch (RuntimeException e) {
+                    motor = null;
+                    playing = false;
+                }
+            }
+        } catch (InterruptedException ignored) {
+            // (the game left the front)
+        } catch (RuntimeException ignored) {
+            // (no more rumble until the game comes back to the front)
+        } finally {
+            try {
+                if (motor != null && playing) motor.stop();
+            } catch (RuntimeException ignored) {
+            }
         }
     }
 

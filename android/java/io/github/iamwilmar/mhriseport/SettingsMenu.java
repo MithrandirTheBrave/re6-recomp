@@ -241,6 +241,7 @@ final class SettingsMenu {
             case 2:
                 buildAim();
                 buildEnemies();
+                buildVibration();
                 header(tr("More", "更多"));
                 pageRow(tr("Cheats", "作弊"), tr("Unlimited ammo and health, and more.", "无限弹药、无限生命等。"), this::buildCheats);
                 buildSaves();
@@ -1971,16 +1972,36 @@ final class SettingsMenu {
                 }, v -> ini.set("enemy_mult", v == 0 ? null : String.valueOf(v + 1)));
     }
 
+    // The game's own vibration (hid_vibration.cpp): game_vibration = 1..3 in mhr.ini, read once a second; off by default
+    private void buildVibration() {
+        header(tr("Vibration", "震动"));
+        String[] levels = {tr("Off", "关"), tr("Weak", "弱"), tr("Medium", "中"), tr("Strong", "强")};
+        choice(tr("Game vibration", "游戏震动"), tr("The game's rumble (shots, hits, explosions): on the controller in use "
+                + "when it has a motor, else on the device itself. If the game's own options turn vibration off, there is "
+                + "none here either. Applies at once.",
+                "游戏本身的震动（开枪、受伤、爆炸等）：正在用的手柄有马达时在手柄上震动，否则由设备本身震动。游戏自己的选项里如果关掉了振动，这里也不会震。立即生效。"),
+                levels, () -> {
+                    String v = ini.get("game_vibration");
+                    try {
+                        int n = v == null ? 0 : Integer.parseInt(v.trim());
+                        return n < 0 || n > 3 ? 0 : n;
+                    } catch (NumberFormatException e) {
+                        return 0;
+                    }
+                }, v -> ini.set("game_vibration", v == 0 ? null : String.valueOf(v)));
+    }
+
     // The built-in cheats (re6_cheats.cpp): switches in mhr.ini, read by the game once a second
     private void buildCheats() {
         header(tr("Cheats", "作弊"));
-        note(tr("They apply at once and only on this device. In online play they can upset the other player's game: "
-                + "turn them off there. Back up your save first. Cheats from mod folders are under Mods & Cheats.",
-                "立即生效，只影响本机。联机时可能影响对方的游戏，请关闭。使用前建议先备份存档。模组文件夹里的金手指在「模组与金手指」里。"));
+        note(tr("They apply at once, on this device. In local play the player who joins plays with the host's cheats "
+                + "(a message says so; they follow when the host changes them) and gets their own back on leaving. Back "
+                + "up your save first. Cheats from mod folders are under Mods & Cheats.",
+                "立即生效，作用于本机。局域网联机时，加入方会跟随房主的作弊设置（会有提示，房主中途更改也会跟着变），离开后恢复自己的设置。使用前建议先备份存档。模组文件夹里的金手指在「模组与金手指」里。"));
         header(tr("Weapons", "武器"));
         flag(tr("Unlimited ammo", "无限弹药"), tr("Guns stay loaded: each shot is put back (you and your partner). Grenades aren't affected.", "枪的弹匣保持满：每射一发就补回一发（你和搭档），不用换弹。手雷等投掷物不受影响。"), "re6_cheat_ammo", false);
         flag(tr("Rapid fire", "快速射击"), tr("Guns fire as fast as you press.", "按多快就射多快。"), "re6_cheat_rapid", false);
-        flag(tr("One-hit kills", "一击必杀"), tr("Any hit is lethal, even a falling body brushing an enemy: crowds can die in a chain.", "任何一下伤害都致命，倒下的尸体碰到敌人也算，敌人扎堆时会连锁死亡。"), "re6_cheat_onehit", false);
+        flag(tr("One-hit kills", "一击必杀"), tr("Any real hit on an enemy is lethal (not on you, your partner or other players), bosses too. One the story still needs alive is kept alive by the game itself, as with any huge hit.", "对敌人的任何一次真实伤害都致命（你、搭档和其他玩家除外），头目也一样。剧情还需要活着的敌人由游戏自己保护，和打出超高伤害时一样。"), "re6_cheat_onehit", false);
         header(tr("Character", "角色"));
         flag(tr("Unlimited health", "无限生命"), tr("Health stays full (you and your partner).", "生命值保持全满（你和搭档）。"), "re6_cheat_health", false);
         flag(tr("Unlimited stamina", "无限体力"), tr("Stamina stays full: melee and dodges without running out.", "体力保持全满，体术和闪避不会耗尽。"), "re6_cheat_stamina", false);
@@ -1997,11 +2018,11 @@ final class SettingsMenu {
         header(tr("Aiming", "瞄准"));
         String[] levels = {tr("Off", "关"), tr("Weak", "弱"), tr("Medium", "中"), tr("Strong", "强")};
         choice(tr("Aim assist", "辅助瞄准"), tr("Raising the gun (ZL) snaps the crosshair to the head of the "
-                + "enemy nearest it, and it follows that enemy while you aim; any move of yours takes over at once, and "
-                + "moving off it lets it go. The crosshair also slows on an enemy. Weak / medium / strong: snap reach 10 / "
-                + "20 / 35 degrees, follow 50 / 80 / 100 %, let go after 3 / 5 / 8 degrees, slowing 85 / 75 / 60 % (head "
-                + "75 / 60 / 45 %). Only on this device. Applies at once.",
-                "举枪（ZL）时准星吸附到离它最近的敌人头部，并在举枪期间跟随；你一动摇杆或滑屏就立即交给你，移开即解除跟随。准星在敌人身上会减速。弱 / 中 / 强：吸附范围 10° / 20° / 35°，跟随力度 50% / 80% / 100%，移开 3° / 5° / 8° 解除，身上速度 85% / 75% / 60%（头部 75% / 60% / 45%）。只影响本机。立即生效。"),
+                + "enemy nearest it, and it follows that enemy while you aim. As soon as you move the right stick or "
+                + "swipe the screen, the aim is all yours: the assist stays off until you raise the gun again. Weak / "
+                + "medium / strong: snap reach 10 / 20 / 35 degrees, follow 50 / 80 / 100 %. Only on this device. "
+                + "Applies at once.",
+                "举枪（ZL）时准星吸附到离它最近的敌人头部，并在举枪期间跟随。你一推右摇杆或滑屏，瞄准就完全交给你，本次举枪内辅助瞄准不再生效，下次举枪才重新生效。弱 / 中 / 强：吸附范围 10° / 20° / 35°，跟随力度 50% / 80% / 100%。只影响本机。立即生效。"),
                 levels, () -> {
                     String v = ini.get("aim_assist");
                     try {
