@@ -454,7 +454,20 @@ size_t pack_nv12(const FrameLayout& l, const uint8_t* src, size_t src_size, uint
     size_t chroma = size_t(l.stride) * l.slice;           // inicio del plano UV (o U en I420)
     bool planar = l.color == kColorYuv420Planar;
     size_t c_stride = planar ? l.stride / 2 : l.stride, c_rows = (l.slice + 1) / 2;
-    if (chroma + c_stride * c_rows * (planar ? 2 : 1) > src_size) return 0;
+    // Solo hace falta que existan los bytes que se leen: el decoder de Exynos (c2.exynos.h264.decoder) corta
+    // el buffer justo tras el ancho visible de la última fila de croma (1920x1080 en stride 2048, corte 1088:
+    // 3342208 bytes, 128 menos que el plano con relleno). Antes se exigía el plano entero y cada frame fallaba:
+    // pantalla negra en el título (issue #4, Galaxy A57). Si aun así falta, se recortan filas.
+    auto end_of = [&](int rows) -> size_t {  // fin del último byte leído con `rows` filas de luma
+        if (rows <= 0) return 0;
+        size_t y_end = size_t(l.crop[1] + rows - 1) * l.stride + l.crop[0] + w;
+        size_t c_row = size_t(l.crop[1] / 2 + rows / 2 - 1);
+        size_t c_end = planar ? chroma + c_stride * c_rows + c_row * c_stride + l.crop[0] / 2 + w / 2
+                              : chroma + c_row * c_stride + (l.crop[0] & ~1) + w;
+        return std::max(y_end, c_end);
+    };
+    while (h > 0 && end_of(h) > src_size) h -= 2;
+    if (h <= 0) return 0;
     const uint8_t* y = src + size_t(l.crop[1]) * l.stride + l.crop[0];
     for (int r = 0; r < h; r++) memcpy(dst + size_t(r) * w, y + size_t(r) * l.stride, w);
     uint8_t* out = dst + size_t(w) * h;
