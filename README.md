@@ -40,7 +40,9 @@ About drivers:
 - On Qualcomm's system driver the app keeps "extended dynamic state" and "dynamic vertex input" off, whatever the
   settings say: with them on, that driver draws models wrong.
 - Turnip isn't shipped with the app; import it yourself as a `.zip` (AdrenoTools format).
-- Mali, PowerVR and other GPUs are untested. Reports are welcome.
+- Other GPUs, from players' reports (not tested here): a Mali-G615 (Dimensity 8350) runs at 40–50 fps at 720p, so
+  turn on Low-end mode there; a Samsung Xclipse 550 showed a black screen at the title video until v0.1.15.
+  PowerVR is untested. Reports are welcome.
 
 ---
 
@@ -136,7 +138,7 @@ Tap the gear. Tabs along the top: **Controls**, **Graphics & Audio**, **Gameplay
     leave the stage from the pause menu). In local play the player who joins plays with the host's cheats and gets
     their own back on leaving. One-hit kills makes any real hit on an enemy lethal (not on you, your partner or other
     players), bosses too; one the story still needs alive is kept alive by the game itself.
-  - Save export (Switch / Eden).
+  - Save export (Switch / Eden), backups and restoring one.
 - **Controls**: layout, edit layout, aim sensitivity, floating stick, function icons, controller settings.
 - **System**: GPU driver, menu language (English / 简体中文) and colours, performance and debug options.
 
@@ -210,7 +212,7 @@ data folder (and `crash.txt` if there is one).
 |---|---|
 | `save/`, `save.bak/` | The save and its backup |
 | `mhr.ini` | Your settings |
-| `log.txt`, `crash.txt` | The last run's log, the last crash |
+| `log.txt`, `crash.txt` | The last run's log (past 2 MB it keeps the first 512 KB and the last 1 MB), the last crash |
 | `shaders/`, `pipelines*.bin`, `spirv.bin` | Shader caches: safe to delete, they're rebuilt |
 | `mods/` | Mods and cheat files of your own |
 
