@@ -11937,17 +11937,8 @@ void Executor::prefetch_compute(const ProgramStage& cs) {
 
 namespace {
 int pipeline_worker_count() {
-    static const int workers = [] {
-        if (NVN_FLAG("pipeline_threads_4")) return 4;
-        if (NVN_FLAG("pipeline_threads_3")) return 3;
-        if (NVN_FLAG("pipeline_threads_2")) return 2;
-        if (NVN_FLAG("pipeline_threads_1")) return 1;
-        // An 8-core ARM Mali phone (Helio G99: 2 big cores + 6 little ones): a new pipeline's draws are skipped until its
-        // compile is done (a face or a mesh missing), and the compiles run on the little cores, which are idle anyway.
-        // Four of them finish a scene's pipelines sooner than two, without touching the cores the game runs on.
-        if (gpu_is_mali() && sysconf(_SC_NPROCESSORS_CONF) >= 8) return 4;
-        return 2;
-    }();
+    static const int workers = NVN_FLAG("pipeline_threads_4") ? 4 : NVN_FLAG("pipeline_threads_3") ? 3
+                               : NVN_FLAG("pipeline_threads_1") ? 1 : 2;
     return workers;
 }
 }  // namespace
@@ -11971,10 +11962,7 @@ Executor::PipelineFuture Executor::enqueue_pipeline(PipelineTask task, bool firs
 
 void Executor::async_loop() {
     pthread_setname_np(pthread_self(), "PipelinesAsync");
-    // Below the game's threads; on an 8-core Mali (the compiles run on the idle little cores) a bit higher, so a face's
-    // or a mesh's pipeline is done sooner (its draws are skipped until then)
-    const bool little_cores = gpu_is_mali() && sysconf(_SC_NPROCESSORS_CONF) >= 8;
-    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), little_cores ? 5 : 10);
+    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);  // por debajo de los hilos del juego
     pin_background_thread();  // núcleos pequeños (lo crea NvnSubmit, que está en los grandes)
     for (;;) {
         PipelineTask job;

@@ -1,6 +1,4 @@
 #include "nnsdk/nvn/vk_defer.h"
-#include <atomic>
-
 #include "nnsdk/nvn/vk.h"
 
 #include <unistd.h>
@@ -120,8 +118,6 @@ void driver_environment() {
     }
 }
 
-std::atomic<uint32_t> g_vendor_id{0};
-
 bool create(VkContext& c, bool system_driver) {
     driver_environment();
     if (!driver::load(system_driver)) return false;
@@ -163,7 +159,6 @@ bool create(VkContext& c, bool system_driver) {
     vkEnumeratePhysicalDevices(c.instance, &count, gpus.data());
     c.gpu = gpus[0];
     vkGetPhysicalDeviceProperties(c.gpu, &c.props);
-    g_vendor_id.store(c.props.vendorID, std::memory_order_relaxed);
     {
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &c.subgroup;
@@ -491,8 +486,6 @@ bool create(VkContext& c, bool system_driver) {
 }
 
 }  // namespace
-
-bool gpu_is_mali() { return g_vendor_id.load(std::memory_order_relaxed) == 0x13B5; }
 
 VkContext* vk() {
     static VkContext context;
