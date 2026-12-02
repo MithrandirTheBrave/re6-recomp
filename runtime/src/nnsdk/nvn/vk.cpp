@@ -253,6 +253,16 @@ bool create(VkContext& c, bool system_driver) {
     for (uint32_t k = 0; k < c.memory.memoryHeapCount; k++)
         NVN_LOG("memoria: heap %u de %llu MB, flags 0x%x\n", k, static_cast<unsigned long long>(c.memory.memoryHeaps[k].size >> 20),
                 c.memory.memoryHeaps[k].flags);
+    // The types too (GitHub issue #8, a Mali-G615): which host-visible ones the CPU caches decides how fast staging and
+    // mirrors are written and read there; find_memory takes the first type with the asked flags
+    for (uint32_t k = 0; k < c.memory.memoryTypeCount; k++) {
+        const VkMemoryPropertyFlags f = c.memory.memoryTypes[k].propertyFlags;
+        NVN_LOG("memoria: tipo %u en heap %u, flags 0x%x (%s%s%s%s)\n", k, c.memory.memoryTypes[k].heapIndex, f,
+                (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "device-local " : "",
+                (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? "host-visible " : "",
+                (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? "coherent " : "",
+                (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? "cached" : "");
+    }
     NVN_LOG("features: ASTC %d, BC %d, ETC2 %d, geometry %d, tess %d, anisotropía %d, escrituras en vértice %d y fragmento %d\n",
             features.textureCompressionASTC_LDR, features.textureCompressionBC, features.textureCompressionETC2,
             features.geometryShader, features.tessellationShader, features.samplerAnisotropy,

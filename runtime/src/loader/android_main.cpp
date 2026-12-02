@@ -49,6 +49,70 @@ int g_log_file = -1;  // log.txt
 int g_log_pipe = -1;  // extremo de lectura de la tubería
 std::atomic<uint64_t> g_log_read{0}, g_log_written{0};  // bytes que LogSD sacó de la tubería y que ya escribió
 
+// log.txt keeps its head and its tail (2026-12-02): a long session used to grow it without end (about 1 MB in half an
+// hour with the detailed log). Once it passes kLogMax, the middle goes: the first kLogHead (the version, the GPU and
+// driver, the settings, the paths: what every report needs first) stays, then one line saying how much was left out,
+// then the last kLogTail (what happened just before a crash). So it stays between 1.5 and 2 MB. Only LogSD writes the
+// file while this runs; drain_log_pipe waits for it (g_log_compacting) before it writes there itself.
+// DEPURACIÓN: <datos>/log_cut_test (read at start): 64 KB, 128 KB and 256 KB instead, to see a cut happen quickly.
+uint64_t kLogHead = 512u << 10, kLogTail = 1u << 20, kLogMax = 2u << 20;
+uint64_t g_log_size = 0;        // bytes in log.txt now
+uint64_t g_log_head_end = 0;    // where the kept head ends (after a whole line); 0 until the first cut
+uint64_t g_log_marker = 0;      // the length of the "left out" line after it
+uint64_t g_log_dropped = 0;     // bytes of log left out so far
+std::atomic<bool> g_log_compacting{false};
+bool g_log_cut_failed = false;  // a cut that couldn't read or write: not tried again (it would be on every write)
+
+bool pwrite_all(int fd, const char* p, size_t n, uint64_t at) {
+    while (n > 0) {
+        const ssize_t w = pwrite(fd, p, n, static_cast<off_t>(at));
+        if (w > 0) {
+            p += w, n -= static_cast<size_t>(w), at += static_cast<uint64_t>(w);
+        } else if (!(w < 0 && errno == EINTR)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void compact_log() {
+    static char* tail = static_cast<char*>(malloc(1u << 20));  // (the largest kLogTail)
+    const int fd = g_log_file;
+    if (!tail || fd < 0 || g_log_size <= kLogMax || g_log_cut_failed) return;
+    g_log_compacting = true;
+    if (!g_log_head_end) {  // the head ends at the first line break after kLogHead
+        char chunk[4096];
+        const ssize_t n = pread(fd, chunk, sizeof chunk, static_cast<off_t>(kLogHead));
+        const void* nl = n > 0 ? memchr(chunk, '\n', static_cast<size_t>(n)) : nullptr;
+        g_log_head_end = kLogHead + (nl ? static_cast<uint64_t>(static_cast<const char*>(nl) - chunk) + 1 : 0);
+    }
+    const uint64_t from = g_log_size - kLogTail;
+    const ssize_t n = pread(fd, tail, kLogTail, static_cast<off_t>(from));
+    if (n <= 0) g_log_cut_failed = true;
+    if (n > 0) {
+        size_t skip = 0;  // (the tail starts at a whole line)
+        if (const void* nl = memchr(tail, '\n', static_cast<size_t>(n)))
+            skip = static_cast<size_t>(static_cast<const char*>(nl) - tail) + 1;
+        g_log_dropped += from + skip - g_log_head_end - g_log_marker;
+        char marker[200];
+        const int m = snprintf(marker, sizeof marker,
+                               "\n[log] ---- %.1f MB of log left out here: log.txt keeps its first %llu KB and its last "
+                               "%llu KB ----\n\n", static_cast<double>(g_log_dropped) / (1 << 20),
+                               static_cast<unsigned long long>(kLogHead >> 10), static_cast<unsigned long long>(kLogTail >> 10));
+        const size_t kept = static_cast<size_t>(n) - skip;
+        if (m > 0 && pwrite_all(fd, marker, static_cast<size_t>(m), g_log_head_end) &&
+            pwrite_all(fd, tail + skip, kept, g_log_head_end + static_cast<uint64_t>(m))) {
+            g_log_marker = static_cast<uint64_t>(m);
+            g_log_size = g_log_head_end + g_log_marker + kept;
+            ftruncate(fd, static_cast<off_t>(g_log_size));
+        } else {
+            g_log_cut_failed = true;
+        }
+        lseek(fd, static_cast<off_t>(g_log_size), SEEK_SET);  // (what comes next goes after it)
+    }
+    g_log_compacting = false;
+}
+
 void write_all(int fd, const char* p, ssize_t n) {
     while (n > 0) {
         const ssize_t w = write(fd, p, static_cast<size_t>(n));
@@ -71,6 +135,8 @@ void* log_writer(void*) {
         if (n > 0) {
             g_log_read += static_cast<uint64_t>(n);
             write_all(g_log_file, buffer, n);
+            g_log_size += static_cast<uint64_t>(n);
+            if (g_log_size > kLogMax) compact_log();
             g_log_written += static_cast<uint64_t>(n);
         } else if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
             if (errno == EAGAIN) usleep(1000);  // drain_log_pipe la dejó sin bloqueo: el proceso está saliendo
@@ -92,6 +158,8 @@ void drain_log_pipe() {
         if (!empty) quiet = 0;
         nanosleep(&step, nullptr);
     }
+    // (LogSD in the middle of cutting the log: what's written now would land past the new end and be cut off)
+    for (int k = 0; k < 400 && g_log_compacting; k++) nanosleep(&step, nullptr);
     const int flags = fcntl(g_log_pipe, F_GETFL);
     if (flags >= 0) fcntl(g_log_pipe, F_SETFL, flags | O_NONBLOCK);
     char buffer[4096];
@@ -112,6 +180,11 @@ bool start_log_pipe() {
     pthread_t thread;
     g_log_file = file;
     g_log_pipe = p[0];
+    if (access((g_data + "/log_cut_test").c_str(), F_OK) == 0) kLogHead = 64u << 10, kLogTail = 128u << 10, kLogMax = 256u << 10;
+    if (file >= 0) {  // (what was written before the pipe is in the file already)
+        const off_t end = lseek(file, 0, SEEK_END);
+        g_log_size = end > 0 ? static_cast<uint64_t>(end) : 0;
+    }
     if (file < 0 || pthread_create(&thread, nullptr, log_writer, nullptr) != 0) {
         if (file >= 0) close(file);
         close(p[0]);
@@ -796,6 +869,16 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
     publish();
 }
 
+// A line from the Java side into log.txt (System.out / System.err only reach logcat): the touch controls' diagnostics
+extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeLog(JNIEnv* env, jclass,
+                                                                                            jstring line) {
+    if (!line) return;
+    const char* s = env->GetStringUTFChars(line, nullptr);
+    if (!s) return;
+    printf("%s\n", s);
+    env->ReleaseStringUTFChars(line, s);
+}
+
 // A motion sample from the device's sensors (Motion.java), for the game's six-axis sensor (hid.cpp)
 extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeMotion(
     JNIEnv*, jclass, jfloat gx, jfloat gy, jfloat gz, jfloat ax, jfloat ay, jfloat az, jlong time_ns) {
@@ -1107,7 +1190,7 @@ void android_main(android_app* app) {
     setenv("NIER_TRAZA_LIGERA", "1", 1);
     setenv("NIER_SONDA_MEMORIA", "", 1);  // DEPURACIÓN: "1": mide los límites del driver al arrancar  // DEPURACIÓN: trazas sin volcar render targets ni shaders
     std::string log = g_data + "/log.txt";
-    if (freopen(log.c_str(), "w", stdout)) {
+    if (freopen(log.c_str(), "w+", stdout)) {  // (w+: read too, for compact_log)
         // Por bloques: línea a línea, cada printf era una escritura en la SD. <datos>/verbose_log o <datos>/log_lines: línea
         // a línea (para leerlo en vivo, y lo último no se pierde si el proceso se cae).
         static char buffer[1 << 16];
