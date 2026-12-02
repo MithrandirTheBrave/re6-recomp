@@ -14,6 +14,8 @@ import android.view.Display;
 import android.view.MotionEvent;
 import android.view.View;
 
+import java.util.Locale;
+
 import io.github.iamwilmar.mhriseport.Controls.Ctl;
 
 // Los controles táctiles, en una ventana transparente encima del juego (GameActivity): la disposición tradicional de un
@@ -370,12 +372,26 @@ final class TouchPad extends View {
         int action = e.getActionMasked();
         int index = e.getActionIndex();
         long timeNs = e.getEventTime() * 1_000_000L;
+        if (action == MotionEvent.ACTION_DOWN) logStale();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            Finger stale = finger(e.getPointerId(index));
+            if (stale != null && staleLogs < STALE_LOGS) {
+                staleLogs++;
+                host.log("[touch] pointer id " + stale.id + " goes down again while still held (on " + stale.ctl + ")");
+            }
+        }
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
                 if (action == MotionEvent.ACTION_POINTER_DOWN) cancelHold();  // (a second finger: no long press)
                 Finger f = free();
-                if (f == null) break;
+                if (f == null) {
+                    if (staleLogs < STALE_LOGS) {
+                        staleLogs++;
+                        host.log("[touch] no free finger slot");
+                    }
+                    break;
+                }
                 f.id = e.getPointerId(index);
                 f.gx = e.getX(index);
                 f.gy = e.getY(index);
@@ -494,6 +510,7 @@ final class TouchPad extends View {
                 break;
         }
         update(action == MotionEvent.ACTION_MOVE);
+        logTouch(e, action, index);  // (after update: with the buttons the game now gets)
         return true;
     }
 
@@ -587,7 +604,12 @@ final class TouchPad extends View {
             if (Math.hypot(x - p[0], y - p[1]) <= near) turn = t;
         }
         if (turn < 0) return;  // (a quick flick: as it came)
-        downTurn = turn;
+        if (turn != downTurn) {
+            host.log(String.format(Locale.ROOT, "[touch] a second finger went down at %d,%d but is at %d,%d: %s", Math.round(f.gx),
+                    Math.round(f.gy), Math.round(x), Math.round(y),
+                    turn == 0 ? "positions as given again" : "its first position comes unturned (" + turn + "), turned from now on"));
+            downTurn = turn;
+        }
         unplace(f, timeNs);
         f.x = f.x0 = x;
         f.y = f.y0 = y;
@@ -618,6 +640,75 @@ final class TouchPad extends View {
             invalidate();
         }
         f.ctl = null;
+    }
+
+    // Diagnostics in log.txt (GitHub issue #7: on one phone a second finger on a button did nothing while the first held
+    // a control): the first touches of each run, as the system delivered them and what each finger ended up on.
+    private static final int TOUCH_LOGS = 60;
+    private int touchLogs, twoFingerMoves;
+    // ... and, all run long, fingers still held when a new touch begins (their lift never came: Odin 2, a stick and ZR
+    // stayed pressed with no finger on them), a pointer id that goes down again, no free slot
+    private static final int STALE_LOGS = 40;
+    private int staleLogs;
+
+    private void logStale() {
+        for (Finger f : fingers) {
+            if (f.id < 0 || staleLogs >= STALE_LOGS) continue;
+            staleLogs++;
+            host.log(String.format(Locale.ROOT,
+                    "[touch] a new touch begins but finger id %d is still held: on %s at %d,%d (down %d ms ago)%s%s%s",
+                    f.id, f.modWindow ? "mod" : f.camera ? "camera" : f.ctl != null ? f.ctl.toString() : f.hud ? "hud" : "none",
+                    Math.round(f.x), Math.round(f.y), SystemClock.uptimeMillis() - f.down, f.check ? ", unchecked" : "",
+                    f.floated ? ", floated" : "", controlsHidden() ? ", controls hidden" : ""));
+        }
+    }
+
+    private void log(String line) {
+        touchLogs++;
+        host.log(line);
+    }
+
+    private void logTouch(MotionEvent e, int action, int index) {
+        if (touchLogs >= TOUCH_LOGS) return;
+        if (action == MotionEvent.ACTION_MOVE && (e.getPointerCount() < 2 || twoFingerMoves++ >= 3)) return;
+        if (touchLogs == 0) {
+            int[] at = new int[2];
+            getLocationOnScreen(at);
+            log("[touch] controls window " + getWidth() + "x" + getHeight() + " at " + at[0] + "," + at[1] +
+                    ", touch " + (cfg.touchOn ? "on" : "off") + (controlsHidden() ? ", hidden" : "") +
+                    (editing ? ", editing" : ""));
+        }
+        String name;
+        switch (action) {
+            case MotionEvent.ACTION_DOWN: name = "DOWN"; break;
+            case MotionEvent.ACTION_POINTER_DOWN: name = "POINTER_DOWN"; break;
+            case MotionEvent.ACTION_MOVE: name = "MOVE"; break;
+            case MotionEvent.ACTION_UP: name = "UP"; break;
+            case MotionEvent.ACTION_POINTER_UP: name = "POINTER_UP"; break;
+            case MotionEvent.ACTION_CANCEL: name = "CANCEL"; break;
+            default: name = "action " + action; break;
+        }
+        StringBuilder s = new StringBuilder("[touch] ").append(name);
+        if (action != MotionEvent.ACTION_MOVE) s.append(" index ").append(index);
+        s.append(", ").append(e.getPointerCount()).append(" pointer(s):");
+        for (int i = 0; i < e.getPointerCount(); i++) {
+            s.append(" id ").append(e.getPointerId(i)).append(" at ").append(Math.round(e.getX(i))).append(',')
+                    .append(Math.round(e.getY(i)));
+            if (i == index && action == MotionEvent.ACTION_POINTER_DOWN)
+                s.append(" (raw ").append(Math.round(e.getRawX(i))).append(',').append(Math.round(e.getRawY(i))).append(')');
+        }
+        s.append("; fingers:");
+        boolean any = false;
+        for (Finger f : fingers) {
+            if (f.id < 0) continue;
+            any = true;
+            s.append(" id ").append(f.id).append('=')
+                    .append(f.modWindow ? "mod" : f.camera ? "camera" : f.ctl != null ? f.ctl.toString() : f.hud ? "hud" : "none");
+        }
+        if (!any) s.append(" none");
+        s.append(String.format(Locale.ROOT, "; buttons 0x%x, device %d, source 0x%x, flags 0x%x", lastButtons,
+                e.getDeviceId(), e.getSource(), e.getFlags()));
+        log(s.toString());
     }
 
     private static float clamp(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }
