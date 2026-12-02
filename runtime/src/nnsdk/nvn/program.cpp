@@ -863,9 +863,18 @@ std::condition_variable g_async_cv;
 std::deque<std::pair<uint64_t, std::pair<uint64_t, const void*>>> g_async_queue;  // (id, (code, control))
 std::unordered_map<uint64_t, AsyncShader> g_async;
 
+// An 8-core ARM Mali phone (Helio G99: 2 big cores for the game, 6 little ones): graphics shaders of a new scene (a
+// character with its face and skin shaders, an effect) are translated on little cores by two threads instead of one,
+// so the draws that wait for them (a face missing, an effect late) wait about half as long.
+bool many_little_cores() {
+    static const bool yes = nvn::gpu_is_mali() && sysconf(_SC_NPROCESSORS_CONF) >= 8 && !NVN_FLAG("single_shader_thread");
+    return yes;
+}
+
 void async_shader_loop() {
     pthread_setname_np(pthread_self(), "ShaderAsync");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);
+    if (many_little_cores()) nvn::pin_background_thread();  // (the game's big cores stay for the game)
     t_prefetch = true;  // (its failures aren't counted or dumped: the executor translates those itself)
     for (;;) {
         std::pair<uint64_t, std::pair<uint64_t, const void*>> job;
@@ -926,7 +935,8 @@ int nvn::translate_or_queue(ProgramStage& stage) {
         static bool started = false;
         if (!started) {
             started = true;
-            std::thread(async_shader_loop).detach();  // lives as long as the process
+            const int threads = many_little_cores() ? 2 : 1;
+            for (int i = 0; i < threads; i++) std::thread(async_shader_loop).detach();  // live as long as the process
         }
         g_async[id].state = 1;
         g_async_queue.emplace_back(id, std::make_pair(stage.code, stage.control));

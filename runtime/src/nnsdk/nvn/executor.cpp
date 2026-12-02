@@ -11971,7 +11971,10 @@ Executor::PipelineFuture Executor::enqueue_pipeline(PipelineTask task, bool firs
 
 void Executor::async_loop() {
     pthread_setname_np(pthread_self(), "PipelinesAsync");
-    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);  // por debajo de los hilos del juego
+    // Below the game's threads; on an 8-core Mali (the compiles run on the idle little cores) a bit higher, so a face's
+    // or a mesh's pipeline is done sooner (its draws are skipped until then)
+    const bool little_cores = gpu_is_mali() && sysconf(_SC_NPROCESSORS_CONF) >= 8;
+    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), little_cores ? 5 : 10);
     pin_background_thread();  // núcleos pequeños (lo crea NvnSubmit, que está en los grandes)
     for (;;) {
         PipelineTask job;
