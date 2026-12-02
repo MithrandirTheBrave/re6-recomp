@@ -23,18 +23,14 @@
 
 #include "nnsdk/ini.h"
 #include "nnsdk/nvn/nvn.h"
-#include "nnsdk/nvn/vk.h"
 
 namespace nvn {
 
 class LiveFlag {
 public:
-    // fallback: what the switch is when neither mhr.ini nor an empty file names it (null: off). With it, "name = 0" in
-    // mhr.ini is how a switch that is on by default gets turned off.
-    explicit LiveFlag(const char* name, bool (*fallback)() = nullptr);
+    explicit LiveFlag(const char* name);
     bool get() const { return value_.load(std::memory_order_relaxed); }
     const char* name() const { return name_; }
-    bool fallback() const { return fallback_ && fallback_(); }
     // Desde el hilo de los interruptores.
     void set(bool v) {
         if (v != value_.exchange(v, std::memory_order_relaxed)) NVN_LOG("switch %s: %s\n", name_, v ? "on" : "off");
@@ -42,7 +38,6 @@ public:
 
 private:
     const char* name_;
-    bool (*fallback_)();
     std::atomic<bool> value_{false};
 };
 
@@ -89,11 +84,7 @@ private:
                 std::lock_guard lock(mutex_);
                 flags = flags_;
             }
-            for (LiveFlag* f : flags) {
-                const bool file_there = present.count(f->name()) != 0;
-                const bool named = values.count(f->name()) != 0 || file_there;
-                f->set(named ? ::nnsdk::ini::on(values, f->name(), file_there) : f->fallback());
-            }
+            for (LiveFlag* f : flags) f->set(::nnsdk::ini::on(values, f->name(), present.count(f->name()) != 0));
         }
     }
 
@@ -102,13 +93,8 @@ private:
     bool started_ = false;
 };
 
-inline LiveFlag::LiveFlag(const char* name, bool (*fallback)()) : name_(name), fallback_(fallback) {
-    bool v = ::nnsdk::ini::on(name_);
-    if (!v && fallback_) {
-        const ::nnsdk::ini::Values values = ::nnsdk::ini::read();
-        const bool named = values.count(name_) != 0 || access((::nnsdk::ini::data_dir() + "/" + name_).c_str(), F_OK) == 0;
-        if (!named) v = fallback_();
-    }
+inline LiveFlag::LiveFlag(const char* name) : name_(name) {
+    const bool v = ::nnsdk::ini::on(name_);
     value_.store(v, std::memory_order_relaxed);
     NVN_LOG("switch %s: %s\n", name_, v ? "on" : "off");
     LiveFlags::instance().add(this);
@@ -122,12 +108,4 @@ inline LiveFlag::LiveFlag(const char* name, bool (*fallback)()) : name_(name), f
     ([]() -> bool {                          \
         static ::nvn::LiveFlag flag(nombre); \
         return flag.get();                   \
-    }())
-
-// Like NVN_FLAG, but on by default on an ARM Mali (once the Vulkan device exists, see gpu_is_mali) unless mhr.ini says
-// "name = 0" (or "name = 1" to turn it on anywhere). Only for the first use after the Vulkan device is up.
-#define NVN_FLAG_MALI(nombre)                                           \
-    ([]() -> bool {                                                     \
-        static ::nvn::LiveFlag flag(nombre, &::nvn::gpu_is_mali);       \
-        return flag.get();                                              \
     }())
