@@ -49,6 +49,10 @@ struct VkContext {
 // Se crea en la primera llamada; nullptr si Vulkan no arranca.
 VkContext* vk();
 
+// true once the Vulkan device exists and it is an ARM Mali (vendor 0x13B5). Unlike vk() it never creates the context,
+// so any thread can ask (the live switches' defaults do).
+bool gpu_is_mali();
+
 const char* vk_result_name(VkResult r);
 
 }  // namespace nvn

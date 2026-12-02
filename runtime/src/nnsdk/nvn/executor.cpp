@@ -3859,7 +3859,7 @@ void Executor::read_flags() {
     // A full barrier with nothing recorded since the last one orders nothing; the driver still drains the GPU and
     // flushes its caches for it (on Turnip, a wait for idle each). About half of the ~250 a frame in MH Rise are those.
     // Off by default (Settings → Performance → Skip empty GPU barriers: <datos>/tight_barriers).
-    skip_redundant_barriers_ = pass_end_is_barrier_ || NVN_FLAG("tight_barriers");
+    skip_redundant_barriers_ = pass_end_is_barrier_ || NVN_FLAG_MALI("tight_barriers");  // Mali flushes whole caches per barrier: on by default there
     // NVN's barrier takes bits: 0x1-0x8 order work (primitives, fragments, fragments of the same tile, indirect data),
     // 0x10-0x80 only invalidate the GPU's caches (textures, shader code, texture descriptors, ZCull). With
     // <datos>/barrier_bits (off by default) they count: one that orders nothing is dropped (the caches it names don't

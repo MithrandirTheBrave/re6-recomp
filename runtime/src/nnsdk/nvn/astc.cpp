@@ -105,7 +105,7 @@ void writer() {
 
 bool wanted() {
     static const bool yes = [] {
-        if (!NVN_FLAG("bc_astc")) return false;
+        if (!NVN_FLAG_MALI("bc_astc")) return false;  // on by default on Mali (it reads less memory per frame), "bc_astc = 0" turns it off
         VkContext* c = vk();
         if (!c) return false;
         for (VkFormat f : {VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK}) {

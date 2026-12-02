@@ -517,12 +517,12 @@ final class SettingsMenu {
                         "把游戏要求 GPU 生成、供 CPU 读取的数据（例如可见性测试结果）返回给游戏。关闭后游戏读到的是零，与旧版本相同。开销很小，立即生效。"),
                 "no_readback_copies", true);
         if (gpu.noBc()) {
-            flag(tr("Textures as ASTC", "使用 ASTC 纹理"),
+            flagMaliDefault(tr("Textures as ASTC", "使用 ASTC 纹理"),
                     tr("This driver can't read the game's BC textures, so they're unpacked to 4-8 times their size. This keeps "
                             + "them compressed as ASTC instead: less memory traffic every frame. Most convert straight across; big "
                             + "ones are encoded on the GPU as they load, while the CPU makes a sharper copy in the background for "
                             + "a cache in the app's storage that later loads use. Restart the game to apply.", "在无法读取 BC 纹理的 GPU 上转码为 ASTC，可节省内存和带宽。首次载入需 CPU 编码，可能较慢；之后使用应用缓存。重启游戏生效。"),
-                    "bc_astc", false);
+                    "bc_astc");
             action(tr("Clear the ASTC cache", "清除 ASTC 缓存"),
                     tr("Deletes the encoded textures (", "删除应用内已编码的纹理（") + astcCacheSize() + tr(") from the app's storage. They're encoded again as "
                             + "they load. Uninstalling the app deletes them too.", "）。下次加载时重新编码；卸载应用也会删除它们。"),
@@ -701,11 +701,11 @@ final class SettingsMenu {
 
     private void buildPerformance() {
         header(tr("GPU work", "GPU 负载"));
-        flag(tr("Skip empty GPU barriers", "跳过空 GPU 屏障"),
+        flagMaliDefault(tr("Skip empty GPU barriers", "跳过空 GPU 屏障"),
                 tr("About half of the GPU's full stops in a frame come right after another one with nothing in between, and "
                         + "still make the GPU wait and flush. On: those are skipped (less waiting, a little less heat). Off "
-                        + "by default: if graphics glitch with it on, turn it off. Applies at once.", "省略中间没有任务的连续 GPU 屏障，减少等待与发热。默认关闭，若开启后画面异常可关闭。立即生效。"),
-                "tight_barriers", false);
+                        + "by default on Mali GPUs (they flush whole caches on every barrier), off elsewhere: if graphics glitch with it on, turn it off. Applies at once.", "省略中间没有任务的连续 GPU 屏障，减少等待与发热。Mali GPU 上默认开启，其他 GPU 默认关闭；若画面异常可关闭。立即生效。"),
+                "tight_barriers");
         flag(tr("Lighter GPU barriers", "更轻的 GPU 屏障"),
                 tr("Many of the game's GPU stops in play only ask the GPU to finish drawing pixels before drawing more. "
                         + "On: those wait for the pixel work only instead of the whole GPU (less waiting, a little "
@@ -2396,6 +2396,16 @@ final class SettingsMenu {
 
     private boolean has(String name) {
         return name != null && ini.on(name);
+    }
+
+    // A switch that is on by default on a Mali (nvn/flags.h, NVN_FLAG_MALI): with no line in mhr.ini it is what the GPU
+    // says, so turning it off has to write "name = 0" and not just remove the line.
+    private boolean hasMaliDefault(String name) {
+        return ini.get(name) != null ? ini.on(name) : gpu.mali() && gpu.known;
+    }
+
+    private void flagMaliDefault(String title, String help, String file) {
+        toggle(title, help, () -> hasMaliDefault(file) ? 1 : 0, v -> ini.set(file, v != 0 ? "1" : "0"));
     }
 
     private void put(String name, boolean on) {
