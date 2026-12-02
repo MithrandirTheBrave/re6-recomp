@@ -4,15 +4,15 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.RenderNode;
 import android.os.SystemClock;
 import android.view.Choreographer;
+import android.view.Display;
 import android.view.MotionEvent;
 import android.view.View;
-
-import java.util.Locale;
 
 import io.github.iamwilmar.mhriseport.Controls.Ctl;
 
@@ -192,6 +192,8 @@ final class TouchPad extends View {
         boolean floated;  // it put the floating left stick under itself
         float lastX, lastY;
         long lastT;
+        boolean check;    // a second finger: where it went down is checked at its next event (recheck)
+        float gx, gy;     // ... the position its ACTION_POINTER_DOWN gave
     }
     // Camera swipe: a finger that drags on the game, away from the controls, turns the camera through the right stick, by
     // how fast it moves (a phone game's swipe camera; the game only has a stick to turn it with). A tap still goes to the
@@ -221,6 +223,8 @@ final class TouchPad extends View {
         this.cfg = cfg;
         this.host = host;
         this.animateControls = animateControls;
+        unturnTest = context instanceof GameActivity &&
+                new Ini(SettingsMenu.gameFolder((GameActivity) context)).on("touch_unturn_test");
         for (int k = 0; k < artwork.length; ++k) artwork[k] = new Appearance();
         for (int i = 0; i < MAX_FINGERS; i++) fingers[i] = new Finger();
         barText.setTextAlign(Paint.Align.CENTER);
@@ -366,23 +370,24 @@ final class TouchPad extends View {
         int action = e.getActionMasked();
         int index = e.getActionIndex();
         long timeNs = e.getEventTime() * 1_000_000L;
-        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-            Finger stale = finger(e.getPointerId(index));
-            if (stale != null && touchLogs < TOUCH_LOGS)
-                log("[touch] pointer id " + stale.id + " goes down again while still held (on " + stale.ctl + ")");
-        }
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
                 if (action == MotionEvent.ACTION_POINTER_DOWN) cancelHold();  // (a second finger: no long press)
                 Finger f = free();
-                if (f == null) {
-                    if (touchLogs < TOUCH_LOGS) log("[touch] no free finger slot");
-                    break;
-                }
+                if (f == null) break;
                 f.id = e.getPointerId(index);
-                f.x = f.x0 = e.getX(index);
-                f.y = f.y0 = e.getY(index);
+                f.gx = e.getX(index);
+                f.gy = e.getY(index);
+                f.check = action == MotionEvent.ACTION_POINTER_DOWN;
+                if (f.check && unturnTest) {  // (the screen's portrait position, as that phone gives it)
+                    float x = f.gx;
+                    f.gx = getHeight() - f.gy;
+                    f.gy = x;
+                }
+                float[] at = f.check ? newFingerAt(f.gx, f.gy) : null;
+                f.x = f.x0 = at != null ? at[0] : f.gx;
+                f.y = f.y0 = at != null ? at[1] : f.gy;
                 f.down = SystemClock.uptimeMillis();
                 f.moved = false;
                 f.mask = 0;
@@ -392,44 +397,10 @@ final class TouchPad extends View {
                         e.getRawX(index), e.getRawY(index));
                 if (f.modWindow) {
                     f.ctl = null;
+                    f.check = false;
                     break;
                 }
-                if (editing && toolbar(f.x, f.y)) {
-                    f.ctl = null;
-                    break;
-                }
-                f.ctl = hit(f.x, f.y);
-                f.floated = false;
-                if (!editing && f.ctl == null && inFloatArea(f.x, f.y) && !stickTaken()) {
-                    f.ctl = Ctl.LSTICK;  // (the stick comes to the thumb)
-                    f.floated = floating = true;
-                    floatX = f.x;
-                    floatY = f.y;
-                    invalidate();
-                }
-                if (editing) {
-                    selected = f.ctl;
-                    if (f.ctl != null) {
-                        f.dx = cx(f.ctl) - f.x;
-                        f.dy = cy(f.ctl) - f.y;
-                    }
-                } else if (f.ctl == null) {
-                    final boolean wasHidden = controllerHidden;
-                    if (wasHidden) host.touchedWhileControllerHidden();
-                    // A long press here (the only finger, held still) hides / shows the controls; not the touch that
-                    // has just brought them back from a controller
-                    cancelHold();
-                    if (cfg.holdToHide && cfg.touchOn && !wasHidden && !controllerHidden && e.getPointerCount() == 1) {
-                        holdFinger = f.id;
-                        postDelayed(holdHide, 750);
-                    }
-                    if (!hudTaken()) {  // (el panel del HUD sigue un dedo: el primero que no es de un control)
-                        f.hud = true;
-                        host.touchPoint(MotionEvent.ACTION_DOWN, f.x, f.y, timeNs, getWidth(), getHeight());
-                    }
-                } else {
-                    press(f, true);
-                }
+                place(f, e.getPointerCount(), timeNs);
                 break;
             }
             case MotionEvent.ACTION_MOVE:
@@ -440,6 +411,7 @@ final class TouchPad extends View {
                         host.modTouch(MotionEvent.ACTION_MOVE, f.id, e.getRawX(i), e.getRawY(i));
                         continue;
                     }
+                    if (f.check) recheck(f, e.getX(i), e.getY(i), e.getPointerCount(), timeNs, false);
                     f.x = e.getX(i);
                     f.y = e.getY(i);
                     if (Math.hypot(f.x - f.x0, f.y - f.y0) > getHeight() * 0.025f) {
@@ -491,6 +463,8 @@ final class TouchPad extends View {
                     if (!all && i != index) continue;
                     Finger f = finger(e.getPointerId(i));
                     if (f == null) continue;
+                    if (f.check && !all && !f.modWindow) recheck(f, e.getX(i), e.getY(i), e.getPointerCount(), timeNs, true);
+                    f.check = false;
                     if (f.modWindow) {
                         host.modTouch(all ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP, f.id,
                                 e.getRawX(i), e.getRawY(i));
@@ -520,58 +494,130 @@ final class TouchPad extends View {
                 break;
         }
         update(action == MotionEvent.ACTION_MOVE);
-        logTouch(e, action, index);  // (after update: with the buttons the game now gets)
         return true;
     }
 
-    // Diagnostics in log.txt (GitHub issue #7: on one phone a second finger on a button did nothing while the first held
-    // a control): the first touches of each run, as the system delivered them and what each finger ended up on.
-    private static final int TOUCH_LOGS = 60;
-    private int touchLogs, twoFingerMoves;
-
-    private void log(String line) {
-        touchLogs++;
-        host.log(line);
+    // What a finger that has just gone down is on: a control (pressed), the edit toolbar, or the game (its touch screen,
+    // or the floating stick)
+    private void place(Finger f, int pointers, long timeNs) {
+        if (editing && toolbar(f.x, f.y)) {
+            f.ctl = null;
+            return;
+        }
+        f.ctl = hit(f.x, f.y);
+        f.floated = false;
+        if (!editing && f.ctl == null && inFloatArea(f.x, f.y) && !stickTaken()) {
+            f.ctl = Ctl.LSTICK;  // (the stick comes to the thumb)
+            f.floated = floating = true;
+            floatX = f.x;
+            floatY = f.y;
+            invalidate();
+        }
+        if (editing) {
+            selected = f.ctl;
+            if (f.ctl != null) {
+                f.dx = cx(f.ctl) - f.x;
+                f.dy = cy(f.ctl) - f.y;
+            }
+        } else if (f.ctl == null) {
+            final boolean wasHidden = controllerHidden;
+            if (wasHidden) host.touchedWhileControllerHidden();
+            // A long press here (the only finger, held still) hides / shows the controls; not the touch that
+            // has just brought them back from a controller
+            cancelHold();
+            if (cfg.holdToHide && cfg.touchOn && !wasHidden && !controllerHidden && pointers == 1) {
+                holdFinger = f.id;
+                postDelayed(holdHide, 750);
+            }
+            if (!hudTaken()) {  // (el panel del HUD sigue un dedo: el primero que no es de un control)
+                f.hud = true;
+                host.touchPoint(MotionEvent.ACTION_DOWN, f.x, f.y, timeNs, getWidth(), getHeight());
+            }
+        } else {
+            press(f, true);
+        }
     }
 
-    private void logTouch(MotionEvent e, int action, int index) {
-        if (touchLogs >= TOUCH_LOGS) return;
-        if (action == MotionEvent.ACTION_MOVE && (e.getPointerCount() < 2 || twoFingerMoves++ >= 3)) return;
-        if (touchLogs == 0) {
-            int[] at = new int[2];
-            getLocationOnScreen(at);
-            log("[touch] controls window " + getWidth() + "x" + getHeight() + " at " + at[0] + "," + at[1] +
-                    ", touch " + (cfg.touchOn ? "on" : "off") + (controlsHidden() ? ", hidden" : "") +
-                    (editing ? ", editing" : ""));
+    // Some phones give a second finger the wrong position in its ACTION_POINTER_DOWN (GitHub issue #7: realme UI 4.0,
+    // Android 13): the screen's own portrait position, not turned like every other one: (113, 2436) for a finger that
+    // the very next event puts at (2436, 1127). The finger then missed its button (and a held button or stick looked like
+    // it took the whole screen). So a second finger's next event checks where it went down: if it fits the turned
+    // position, the finger goes where it really is, and from then on every second finger is turned straight away.
+    private final boolean unturnTest;  // (mhr.ini touch_unturn_test: act like that phone, to test this)
+    private int downTurn;  // 0: as given; 90 / 270: a second finger's first position comes unturned, for this screen turn
+
+    private float[] newFingerAt(float x, float y) {
+        int turn = downTurn;
+        if (turn == 0 && !inside(x, y)) turn = screenTurn();  // (off the screen: surely unturned)
+        if (turn == 0) return null;
+        float[] p = turned(x, y, turn);
+        return inside(p[0], p[1]) ? p : null;
+    }
+
+    private boolean inside(float x, float y) { return x >= 0 && y >= 0 && x < getWidth() && y < getHeight(); }
+
+    private int screenTurn() {
+        Display d = getDisplay();
+        int r = d != null ? d.getRotation() : android.view.Surface.ROTATION_90;
+        return r == android.view.Surface.ROTATION_90 ? 90 : r == android.view.Surface.ROTATION_270 ? 270 : 0;
+    }
+
+    // A position in the screen's portrait (natural) orientation, turned into this view's
+    @SuppressWarnings("deprecation")
+    private float[] turned(float x, float y, int turn) {
+        Point s = new Point(getWidth(), getHeight());
+        Display d = getDisplay();
+        if (d != null) d.getRealSize(s);
+        int[] at = new int[2];
+        getLocationOnScreen(at);
+        float sx = turn == 90 ? y : s.x - y, sy = turn == 90 ? s.y - x : x;
+        return new float[] {sx - at[0], sy - at[1]};
+    }
+
+    // A second finger's next event (a move, or its lift for a quick tap): where it really is
+    private void recheck(Finger f, float x, float y, int pointers, long timeNs, boolean lifting) {
+        f.check = false;
+        if (editing) return;
+        float near = getHeight() * 0.08f;
+        if (Math.hypot(x - f.x0, y - f.y0) <= near) return;  // (it went down where it was put)
+        int turn = -1;
+        if (Math.hypot(x - f.gx, y - f.gy) <= near) turn = 0;
+        for (int t = 90; turn < 0 && t <= 270; t += 180) {
+            float[] p = turned(f.gx, f.gy, t);
+            if (Math.hypot(x - p[0], y - p[1]) <= near) turn = t;
         }
-        String name;
-        switch (action) {
-            case MotionEvent.ACTION_DOWN: name = "DOWN"; break;
-            case MotionEvent.ACTION_POINTER_DOWN: name = "POINTER_DOWN"; break;
-            case MotionEvent.ACTION_MOVE: name = "MOVE"; break;
-            case MotionEvent.ACTION_UP: name = "UP"; break;
-            case MotionEvent.ACTION_POINTER_UP: name = "POINTER_UP"; break;
-            case MotionEvent.ACTION_CANCEL: name = "CANCEL"; break;
-            default: name = "action " + action; break;
+        if (turn < 0) return;  // (a quick flick: as it came)
+        downTurn = turn;
+        unplace(f, timeNs);
+        f.x = f.x0 = x;
+        f.y = f.y0 = y;
+        place(f, pointers, timeNs);
+        if (lifting && f.mask != 0) {  // (a tap that only shows where it was as it lifts: its button, for a moment)
+            final long bits = f.mask;
+            pulse |= bits;
+            postDelayed(() -> {
+                pulse &= ~bits;
+                update();
+            }, 90);
         }
-        StringBuilder s = new StringBuilder("[touch] ").append(name);
-        if (action != MotionEvent.ACTION_MOVE) s.append(" index ").append(index);
-        s.append(", ").append(e.getPointerCount()).append(" pointer(s):");
-        for (int i = 0; i < e.getPointerCount(); i++)
-            s.append(" id ").append(e.getPointerId(i)).append(" at ").append(Math.round(e.getX(i))).append(',')
-                    .append(Math.round(e.getY(i)));
-        s.append("; fingers:");
-        boolean any = false;
-        for (Finger f : fingers) {
-            if (f.id < 0) continue;
-            any = true;
-            s.append(" id ").append(f.id).append('=')
-                    .append(f.modWindow ? "mod" : f.camera ? "camera" : f.ctl != null ? f.ctl.toString() : f.hud ? "hud" : "none");
+    }
+
+    // Undoes place(): the control it pressed (or the latch it flipped), the game's touch, the floating stick
+    private void unplace(Finger f, long timeNs) {
+        if (f.hud) host.touchPoint(MotionEvent.ACTION_CANCEL, f.x, f.y, timeNs, getWidth(), getHeight());
+        f.hud = false;
+        Ctl c = f.ctl;
+        if (c != null) {
+            if (c != Ctl.LSTICK && c != Ctl.RSTICK && c != Ctl.DPAD && c != Ctl.MENU && c != Ctl.MOD && c != Ctl.AIM &&
+                    cfg.hold[c.ordinal()] && !cfg.dragCam[c.ordinal()])
+                latched[c.ordinal()] = !latched[c.ordinal()];
+            release(f, false);
         }
-        if (!any) s.append(" none");
-        s.append(String.format(Locale.ROOT, "; buttons 0x%x, device %d, source 0x%x, flags 0x%x", lastButtons,
-                e.getDeviceId(), e.getSource(), e.getFlags()));
-        log(s.toString());
+        if (f.floated) {
+            f.floated = floating = false;
+            invalidate();
+        }
+        f.ctl = null;
     }
 
     private static float clamp(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }
