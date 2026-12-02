@@ -454,18 +454,14 @@ final class SettingsMenu {
                 "system_bars", false);
         toggle(tr("Draw controls with the GPU", "使用 GPU 绘制触控按键"),
                 tr("The touch controls drawn by the GPU, as Android usually does. Off: drawn by the CPU, which keeps them "
-                        + "away from the phone's OpenGL driver; Mali's crashed there while hunting. Off by default on MediaTek "
-                        + "and Exynos. Takes effect the next time you start the game.", "开启后使用 Android GPU 绘制触控界面，关闭后使用 CPU。部分 Mali 设备的 OpenGL 驱动可能在狩猎时崩溃，联发科和 Exynos 设备默认关闭。下次启动生效。"),
+                        + "away from the phone's OpenGL driver; Mali's crashed there in play. Off by default on MediaTek "
+                        + "and Exynos. Takes effect the next time you start the game.", "开启后使用 Android GPU 绘制触控界面，关闭后使用 CPU。部分 Mali 设备的 OpenGL 驱动可能在游戏中崩溃，联发科和 Exynos 设备默认关闭。下次启动生效。"),
                 () -> GameActivity.touchOnGpu(ini) ? 1 : 0, v -> ini.set("touch_gpu", v != 0 ? "1" : "0"));
         flag(tr("Docked mode", "底座模式"),
                 tr("The game thinks it's on the dock: its TV picture (1080p output, about twice the pixels of handheld) and "
                         + "your controls as player 1's Pro Controller. Much more work for the GPU: for strong phones. Takes "
                         + "effect on the next start.", "使用主机的电视模式（1080p 输出，像素约为掌机的两倍），控制器作为玩家一的 Pro 手柄。GPU 负载较高，下次启动生效。"),
                 "dock_mode", false);
-        flag(tr("Dynamic resolution", "动态分辨率"),
-                tr("If the GPU can't finish a frame in time, it lowers the resolution in steps (down to 73 % of the base) "
-                        + "and raises it again when there's room. Off: always the base.", "GPU 来不及完成一帧时逐级降低分辨率，最低为基础分辨率的 73%；负载降低后再升高。关闭后固定为基础分辨率。"),
-                "no_dynamic_resolution", true);
         flag(tr("FSR upscaling", "FSR 超分辨率"),
                 tr("AMD FSR 1 takes the 720p picture to the screen sharper than a plain scale. Off: linear scaling, a "
                         + "little cheaper.", "使用 AMD FSR 1 将 720p 画面放大至屏幕。关闭后采用开销较低的线性缩放。"),
@@ -506,48 +502,19 @@ final class SettingsMenu {
     private void buildGraphics() {
         header(tr("Effects", "特效"));
         flag(tr("Shadows", "阴影"),
-                tr("Those of the hunters, monsters and scenery. Off, the shadow maps aren't drawn: less work for a weak "
-                        + "GPU. Applies at once.", "绘制猎人、怪物及场景的阴影。关闭可减少 GPU 负载。立即生效。"),
+                tr("Those of the characters, enemies and scenery. Off, the shadow maps aren't drawn: less work for a weak "
+                        + "GPU. Applies at once.", "绘制角色、敌人及场景的阴影。关闭后不绘制阴影贴图，可减少 GPU 负载。立即生效。"),
                 "no_shadows", true);
-        note(gameStatus());
-        exclusive(tr("Shadow quality", "阴影质量"),
-                tr("The size of the shadow maps, as a share of the game's own. Lower: blurrier shadow edges and a lot less "
-                        + "GPU work in one of the heaviest passes. Applies at once.", "相对于游戏默认值的阴影贴图大小。调低后阴影边缘更模糊，阴影绘制的 GPU 开销也会降低。立即生效。"),
-                new String[] {tr("Game's", "游戏默认"), tr("Half", "二分之一"), tr("Quarter", "四分之一")}, new String[] {null, "shadow_half", "shadow_quarter"});
-        exclusive(tr("Tessellation", "曲面细分"),
-                tr("The extra detail the game adds to some ground. Fast: a cheap version that leaves most of that detail "
-                        + "out (on ARM's older drivers, which crash on it, the same as Off). Accurate: drawn as the game "
-                        + "means it, more GPU work. Off: not drawn, the least. Next start.",
-                        "游戏为部分地面添加的额外细节。快速：省略大部分细节的低开销版本（在会因此崩溃的 ARM 旧驱动上等同于关闭）。精确：按游戏原样绘制，GPU 开销更高。关闭：不绘制，开销最低。下次启动生效。"),
-                new String[] {tr("Fast", "快速"), tr("Accurate", "精确"), tr("Off", "关闭")}, new String[] {null, "tess_accurate", "no_tess"});
-        flag(tr("Dynamic shadows", "动态阴影"),
-                tr("Shadows of things that move (hunters, monsters, swaying plants), like the PC's option. Off: only the "
-                        + "scenery's shadows, a lot less shadow work. Applies at once.", "绘制猎人、怪物和摇曳植物等移动物体的阴影。关闭后仅保留场景阴影。立即生效。"),
-                "no_dynamic_shadows", true);
-        flag(tr("Foliage sway", "植被摆动"),
-                tr("Grass and leaves moving in the wind, like the PC's option. Off: they stand still, a bit less vertex "
-                        + "work. Applies at once.", "草木随风摆动。关闭可减少顶点处理。立即生效。"),
-                "no_foliage_sway", true);
-        exclusive(tr("Effects resolution (experimental)", "特效分辨率（实验性）"),
-                tr("The size of the buffer the game draws particles, smoke and other see-through effects into, as steps "
-                        + "below the game's own (which is already reduced). Lower: blurrier effects, less GPU work in "
-                        + "big fights. Applies at once.", "粒子、烟雾等半透明特效的绘制分辨率。游戏默认已降低，继续调低会使特效变模糊，同时减轻大型战斗的 GPU 负载。立即生效。"),
-                new String[] {tr("Game's", "游戏默认"), tr("One step lower", "降低一级"), tr("Two steps lower", "降低两级")},
-                new String[] {null, "effects_lower", "effects_lowest"});
-        flag(tr("Ambient occlusion (experimental)", "环境光遮蔽（实验性）"),
-                tr("The soft darkening where things meet (the game's geometry AO). Off: flatter look, less GPU work. "
-                        + "Applies at once.", "在物体接触处添加柔和的暗部。关闭后画面更平，GPU 负载更低。立即生效。"),
-                "no_ao", true);
         flag(tr("Fast depth test", "快速深度测试"),
                 tr("The colour pass skips hidden pixels earlier (it uses the depth test the GPU can reject fast with), "
-                        + "which can give a few more FPS, mostly on Adreno. Grass and leaves keep the game's own test so "
-                        + "they don't turn into solid cards. Applies at once.", "在颜色绘制时提前剔除被遮挡的像素，部分 Adreno 设备可提升帧率。草木保留游戏的深度测试。立即生效。"),
+                        + "which can give a few more FPS, mostly on Adreno. Cut-out surfaces (leaves, fences, hair) keep the "
+                        + "game's own test so they don't turn into solid cards. Applies at once.", "在颜色绘制时提前剔除被遮挡的像素，部分 Adreno 设备可提升帧率。树叶、铁丝网、头发等镂空表面保留游戏的深度测试。立即生效。"),
                 "fast_depth", false);
         header(tr("Detail", "细节"));
         flag(tr("Occlusion results", "遮挡查询结果"),
-                tr("Lets the game see which small things its GPU test found visible, so endemic life, wirebugs and some "
-                        + "lights get drawn. Off: they stay invisible (you can still gather them). Costs almost nothing. "
-                        + "Applies at once.", "将 GPU 可见性结果提供给游戏，用于绘制环境生物、翔虫和部分光源。关闭后仍能采集不可见的对象。开销很小，立即生效。"),
+                tr("Copies the game asks the GPU to make for its CPU to read (such as visibility tests) are returned to the "
+                        + "game. Off: the game reads zeros there, as in older versions. Costs almost nothing. Applies at once.",
+                        "把游戏要求 GPU 生成、供 CPU 读取的数据（例如可见性测试结果）返回给游戏。关闭后游戏读到的是零，与旧版本相同。开销很小，立即生效。"),
                 "no_readback_copies", true);
         if (gpu.noBc()) {
             flag(tr("Textures as ASTC", "使用 ASTC 纹理"),
@@ -564,16 +531,6 @@ final class SettingsMenu {
                         build();
                     });
         }
-        exclusive(tr("Model detail", "模型细节"),
-                tr("How soon models switch to their simpler versions with distance (the PC version's mesh quality). Lower: "
-                        + "less work for the GPU, simpler models a little closer. Applies at once.", "调整随距离切换低细节模型的时机。调低后，更近的模型也会简化，GPU 负载随之下降。立即生效。"),
-                new String[] {tr("Game's", "游戏默认"), tr("Low", "低"), tr("Lowest", "更低"), tr("Minimum", "最低"), tr("High", "高")},
-                new String[] {null, "model_detail_low", "model_detail_lowest", "model_detail_min", "model_detail_high"});
-        exclusive(tr("Texture streaming", "纹理流送"),
-                tr("How many of the largest texture sizes the game skips loading. Fewer: blurrier textures up close, less "
-                        + "memory and bandwidth. Applies as textures load.", "跳过最高的若干级纹理。较小的纹理在近处更模糊，但可节省内存和带宽。加载纹理时生效。"),
-                new String[] {tr("Game's", "游戏默认"), tr("One size smaller", "缩小一级"), tr("Two sizes smaller", "缩小两级")},
-                new String[] {null, "texture_bias_1", "texture_bias_2"});
         header(tr("Textures", "纹理"));
         {
             final String[] files = {null, "bindless_arrays", "no_bindless_arrays"};
@@ -750,10 +707,10 @@ final class SettingsMenu {
                         + "by default: if graphics glitch with it on, turn it off. Applies at once.", "省略中间没有任务的连续 GPU 屏障，减少等待与发热。默认关闭，若开启后画面异常可关闭。立即生效。"),
                 "tight_barriers", false);
         flag(tr("Lighter GPU barriers", "更轻的 GPU 屏障"),
-                tr("Many of the game's GPU stops in a hunt only ask the GPU to finish drawing pixels before drawing more. "
+                tr("Many of the game's GPU stops in play only ask the GPU to finish drawing pixels before drawing more. "
                         + "On: those wait for the pixel work only instead of the whole GPU (less waiting, a little "
                         + "less heat). Off by default: if graphics glitch with it on, turn it off. Applies at once.",
-                        "狩猎中游戏的许多 GPU 屏障只要求先画完像素。开启后这些屏障只等待像素部分，而不是整个 GPU（等待更少，发热略低）。默认关闭，若开启后画面异常可关闭。立即生效。"),
+                        "游戏中许多 GPU 屏障只要求先画完像素。开启后这些屏障只等待像素部分，而不是整个 GPU（等待更少，发热略低）。默认关闭，若开启后画面异常可关闭。立即生效。"),
                 "barrier_bits", false);
         flag(tr("Fast textures", "快速纹理"),
                 tr("For speed over accuracy: each draw's textures are looked up by where the game keeps them ("
@@ -774,8 +731,8 @@ final class SettingsMenu {
         flag(tr("GPU texture unswizzle", "GPU 纹理重排"),
                 tr("Switch textures are stored in a tiled order, and each one is put back in plain rows before the GPU gets "
                         + "it. On: the GPU does that instead of the CPU, which then only copies each texture as it is, so "
-                        + "loading an area or a monster stutters less (like Eden's option). Off by default until it's been "
-                        + "tried on more phones. Applies at once.", "使用 GPU 将 Switch 的分块纹理重排为行布局，CPU 只需复制原始数据，可减轻区域或怪物加载时的卡顿。默认关闭，立即生效。"),
+                        + "loading an area or new enemies stutters less (like Eden's option). Off by default until it's been "
+                        + "tried on more phones. Applies at once.", "使用 GPU 将 Switch 的分块纹理重排为行布局，CPU 只需复制原始数据，可减轻载入区域或新敌人时的卡顿。默认关闭，立即生效。"),
                 "gpu_unswizzle", false);
         if (gpu.adreno()) {
             header("GPU");
@@ -1102,13 +1059,6 @@ final class SettingsMenu {
                     reportStatus = tr("Frame captured. Wait a few seconds before saving the report.", "已请求捕获，请稍等几秒再保存报告。");
                     dialog.dismiss();
                 });
-        action(tr("Capture loading illustration", "捕获加载插画"),
-                tr("Saves draw states and pixels before scaling for the next frame that binds the Rise loading illustration, in a loading-f… folder under the game data folder.", "捕获下一次绑定加载插画时的绘制状态及缩放前像素，保存至游戏数据目录下的 loading-f… 文件夹。"),
-                () -> {
-                    reportStatus = BugReport.trigger(folder, "trazar", "loading_iam")
-                            ? tr("Loading illustration capture requested.", "已请求捕获加载插画。") : tr("Could not write the capture request.", "无法写入捕获请求。");
-                    build();
-                });
         action(tr("Save the report", "保存报告"),
                 tr("Puts log.txt, your settings and the captured frame into Download/mhrise-report.zip, to send.", "将 log.txt、设置及已捕获的帧保存到 Download/mhrise-report.zip。"),
                 this::saveReport);
@@ -1135,11 +1085,6 @@ final class SettingsMenu {
         flag(tr("Retry rejected pipelines", "重试被拒绝的管线"),
                 tr("When the driver rejects a pipeline, its shaders are translated again with safer options.", "驱动拒绝管线时，使用更保守的选项重新翻译着色器。"),
                 "no_safe_translation", true);
-        exclusive(tr("GPU occlusion culling", "GPU 遮挡剔除"),
-                tr("The game hides what its GPU test says is behind something else. Auto: off on Mali, where that test's "
-                        + "compute shaders don't run right on 16-lane subgroups and grass and trees popped in and out; on "
-                        + "elsewhere. Off: the game culls by the camera alone, a bit more to draw. Applies at once.", "隐藏 GPU 判定被遮挡的物体。自动模式在 Mali 上关闭，避免 16 通道子组计算异常导致草木闪现；其他设备默认开启。关闭后仅按相机范围剔除。立即生效。"),
-                new String[] {tr("Auto", "自动"), tr("On", "开"), tr("Off", "关")}, new String[] {null, "gpu_occlusion", "no_gpu_occlusion"});
         if (gpu.mali())
             exclusive(tr("Exact draw counts (old drivers)", "精确绘制计数（旧驱动）"),
                     tr("On drivers without draw-indirect-count (ARM's on a Dimensity 720), the vertex shader drops the "
@@ -1167,8 +1112,8 @@ final class SettingsMenu {
                     tr("Each render pass covers the whole image, not just the part that's drawn.", "每个渲染通道覆盖整张图像。"),
                     "no_area", false);
             flag(tr("Qualcomm: return after a switch", "高通：switch 后返回"),
-                    tr("On Qualcomm's driver, a return on a switch's impossible path instead of \"unreachable\" (without "
-                            + "it the hunter's face wasn't drawn).", "在高通驱动上，switch 不可达的分支使用 return，避免猎人面部不显示。") + next,
+                    tr("On Qualcomm's driver, a return on a switch's impossible path instead of \"unreachable\" (found in "
+                            + "another game: without it a face wasn't drawn).", "在高通驱动上，switch 不可达的分支使用 return（在其他游戏中曾导致角色面部不显示）。") + next,
                     "no_return_qualcomm", true);
             flag(tr("Qualcomm: emulated shuffle", "高通：模拟 shuffle"),
                     tr("On Qualcomm's driver, shuffle with a dynamic index is emulated, as in Eden.", "在高通驱动上模拟动态索引的 shuffle 操作。") + next,
@@ -2039,6 +1984,8 @@ final class SettingsMenu {
                 "motion_sensor", false);
     }
 
+    // RE6's save is the Switch's own save folder (save/SAVEDATA): it's zipped as it is, and backed up and restored as a
+    // folder (SaveFiles). Import, Steam and conversion were MH Rise's (its data00-1.bin slots and the PC's win64_save).
     private void buildSaves() {
         if (folder == null) {
             note(tr("Pick the game folder first.", "请先选择游戏目录。"));
@@ -2048,46 +1995,27 @@ final class SettingsMenu {
         header(tr("This save", "当前存档"));
         note(SaveFiles.describe(folder, chinese) + tr(" The port uses the Switch's save files, so a save exported from here works on the "
                 + "Switch (with JKSV or Checkpoint), Eden and Yuzu as it is.", "本移植版使用 Switch 存档格式，导出的存档可直接用于 Switch（JKSV 或 Checkpoint）、Eden 和 Yuzu。"));
-        action(tr("Export (Switch, Eden)", "导出（Switch、Eden）"), tr("Saves a zip of the save folder: data001Slot.bin, data00-1.bin.", "将含有 data001Slot.bin、data00-1.bin 的存档目录打包为 ZIP。"), () -> {
+        action(tr("Export (Switch, Eden)", "导出（Switch、Eden）"), tr("Saves a zip of the save folder (SAVEDATA).", "将存档目录（SAVEDATA）打包为 ZIP。"), () -> {
             dialog.dismiss();
             activity.exportSave(false);
         });
-        action(tr("Export for Steam", "导出至 Steam"), tr("Converts the save to the PC version's and zips it in win64_save/, to put in Steam's "
-                + "...\\1446780\\remote\\win64_save (close the game first, and turn off Steam Cloud for it or it may bring the "
-                + "old one back). It's encrypted for the Steam account below.", "转换为 PC 版格式，并按下方 Steam 账户加密。解压到 Steam 的 1446780/remote/win64_save 目录。请先关闭游戏及 Steam 云同步，以免旧存档被自动恢复。"), () -> {
-            dialog.dismiss();
-            activity.exportSave(true);
+        action(tr("Back up now", "立即备份"), tr("Copies the save as it is now into the app's backups (the last 10 are kept). Not "
+                + "while the game shows its saving icon.", "把当前存档复制到备份中（保留最近 10 个）。游戏显示保存图标时请勿操作。"), () -> {
+            try {
+                String name = SaveFiles.backup(folder);
+                saveMessage = name != null ? tr("Backed up as ", "已备份为 ") + name + tr(".", "。")
+                                           : tr("There's no save to back up yet.", "还没有可备份的存档。");
+            } catch (IOException e) {
+                saveMessage = tr("Couldn't back it up: ", "备份失败：") + e.getMessage();
+            }
+            build();
         });
-
-        header(tr("Steam account", "Steam 账户"));
-        String account = SaveFiles.steamAccount(folder);
-        note(account != null ? tr("Saves for Steam are encrypted for ", "Steam 存档将为以下账户加密：") + account + "." : tr("None yet: a save for Steam comes "
-                + "out unencrypted. The PC version encrypts its saves with a key that comes from the Steam ID, and the only way "
-                + "to get that key is from a save the game encrypted for that account, so the port learns it from any Steam "
-                + "save it opens. Played in the port first? Start the PC game once on that account, make a character and "
-                + "save, then pick that save here.", "尚未识别账户，导出的 Steam 存档不会加密。请用该账户在 PC 版创建角色并保存，然后在此选择该存档以读取加密信息。"));
-        action(tr("Set from a Steam save", "从 Steam 存档识别账户"), tr("Pick a save from that Steam account (a zip or its win64_save folder). Nothing is "
-                + "imported: the port only learns the account's key and the PC version's layout from it.", "选择该账户的存档 ZIP 或 win64_save 目录。仅识别账户密钥和存档结构，不导入存档。"), () -> dropDown(
-                tr("Set from a Steam save", "从 Steam 存档识别账户"), new String[] {tr("From a .zip", "从 ZIP 文件"), tr("From a folder", "从文件夹")}, -1, i -> {
-                    dialog.dismiss();
-                    activity.pickSave(i == 1, 2);
-                }));
-
-        header(tr("Import", "导入"));
-        note(tr("Takes the place of this save. The one here is backed up first. A Steam save is converted on the way in: it's "
-                + "decrypted with your Steam ID (read from the save itself when it can be, asked for when not), then filled "
-                + "into this save's layout. The game closes right after, so it can't write the old save back.", "先备份当前存档，再替换。Steam 存档会先用 Steam ID 解密并转换，需要时会提示输入 ID。导入完成后游戏会关闭，避免旧存档被写回。"));
-        String[] from = {tr("From a .zip", "从 ZIP 文件"), tr("From a folder", "从文件夹")};
-        action(tr("Import a save", "导入存档"), tr("A zip or a folder with data00-1.bin and a data00#Slot.bin, from the Switch, Eden, Yuzu, "
-                + "another copy of the port, or Steam (win64_save).", "选择含 data00-1.bin 和 data00#Slot.bin 的存档 ZIP 或目录。支持 Switch、Eden、Yuzu、其他移植版及 Steam 的 win64_save。"), () -> dropDown(tr("Import a save", "导入存档"), from, -1, i -> {
-                    dialog.dismiss();
-                    activity.pickSave(i == 1, 0);
-                }));
         List<File> backups = SaveFiles.backups(folder);
         if (!backups.isEmpty()) {
             String[] names = new String[backups.size()];
             for (int i = 0; i < names.length; i++) names[i] = backups.get(i).getName();
-            action(tr("Restore a backup", "恢复备份"), tr("The save as it was before an import or restore (the last 10 are kept).", "恢复到导入或还原之前的状态，保留最近 10 个备份。"),
+            action(tr("Restore a backup", "恢复备份"), tr("The save as it was when it was backed up. The one here is backed up first, "
+                    + "and the game closes right after, so it can't write the old save back.", "恢复到备份时的存档。会先备份当前存档，之后游戏会关闭，避免旧存档被写回。"),
                     () -> dropDown(tr("Restore a backup", "恢复备份"), names, -1, i -> dropDown(tr("Restore the save from ", "从以下备份恢复存档：") + names[i] + "?",
                             new String[] {tr("Keep this one", "保留当前存档"), tr("Restore it", "恢复备份")}, -1, k -> {
                                 if (k == 1) {
@@ -2103,16 +2031,6 @@ final class SettingsMenu {
                                 build();
                             })));
         }
-
-        header(tr("Convert", "转换"));
-        note(tr("A save from one platform into a zip for the other, without touching this one. Steam to Switch fills this "
-                + "save's layout (have one here first for the best result). Switch to Steam fills the Steam account's save "
-                + "and is encrypted for it.", "将存档转换成另一平台的 ZIP 文件，保留当前存档。Steam 转 Switch 会沿用现有存档结构，建议先在本机建档。转至 Steam 时将按该账户加密。"));
-        action(tr("Convert a save", "转换存档"), tr("Pick a Steam save to get the Switch's, or a Switch save to get Steam's; then where to "
-                + "save the zip.", "选择 Steam 或 Switch 存档以转换到另一平台，然后选择 ZIP 的保存位置。"), () -> dropDown(tr("Convert a save", "转换存档"), from, -1, i -> {
-                    dialog.dismiss();
-                    activity.pickSave(i == 1, 1);
-                }));
     }
 
     private void buildMods() {

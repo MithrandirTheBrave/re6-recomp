@@ -379,7 +379,7 @@ final class SaveFiles {
         for (File f : files) out.put(f.getName(), Files.readAllBytes(f.toPath()));
         Zip z = new Zip();
         z.bytes = zip(out, "");
-        z.name = "MHRise save " + stamp() + ".zip";
+        z.name = "RE6 save " + stamp() + ".zip";
         z.message = "Save exported: " + String.join(", ", out.keySet()) + ".";
         return z;
     }
