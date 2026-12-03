@@ -1,5 +1,7 @@
 package io.github.iamwilmar.mhriseport;
 
+import android.os.Build;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -8,6 +10,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 // <data>/mhr.ini: every choice of the settings menu, one "name = value" per line, instead of a file per switch. The
@@ -23,7 +26,10 @@ final class Ini {
     Ini(File folder) {
         this.folder = folder;
         load();
-        if (folder != null) migrateDriverEnv();
+        if (folder != null) {
+            migrateDriverEnv();
+            applyDeviceDefaults();
+        }
     }
 
     // Again before each change: the in-game panel also writes the file (the FPS counter).
@@ -116,6 +122,20 @@ final class Ini {
     }
 
     // driver_env.txt from earlier builds: its variables go into the ini.
+    // First start on a Helio G99 (board mt6789: a Mali-G57 MC2 that the game keeps at 80-90 % at 720p): 540p, unless a
+    // resolution was chosen already. Once only: whatever the menu changes afterwards stays.
+    private void applyDeviceDefaults() {
+        if (values.containsKey("device_defaults")) return;
+        String hardware = (Build.HARDWARE + " " + Build.BOARD).toLowerCase(Locale.ROOT);
+        if (hardware.contains("mt6789")) {
+            boolean chosen = false;
+            for (String r : new String[] {"resolution_360", "resolution_540", "resolution_900", "resolution_1080"}) chosen |= on(r);
+            if (!chosen) values.put("resolution_540", "1");
+        }
+        values.put("device_defaults", "1");
+        save();
+    }
+
     private void migrateDriverEnv() {
         File old = new File(folder, "driver_env.txt");
         if (!old.isFile()) return;
