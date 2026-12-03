@@ -445,6 +445,7 @@ public final class SetupActivity extends Activity {
             if (first == null) first = changeData;
         }
         action(tr("GPU driver", "GPU 驱动"), false, v -> startActivity(new Intent(this, DriverActivity.class)));
+        action(tr("Optimization", "优化"), false, v -> startActivity(new Intent(this, OptimizeActivity.class).putExtra("force", true)));
         if (message != null) say(message.get(), color);
         first.requestFocus();
     }
@@ -470,7 +471,7 @@ public final class SetupActivity extends Activity {
                 return;
             }
         }
-        startActivity(new Intent(this, GameActivity.class));
+        startActivity(new Intent(this, OptimizeActivity.class));
         overridePendingTransition(0, 0);
         finish();
     }
