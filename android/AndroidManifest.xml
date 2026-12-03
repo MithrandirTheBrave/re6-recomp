@@ -37,6 +37,13 @@
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|keyboard|keyboardHidden|navigation|uiMode"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+        <!-- Optimization screen between the setup and the game: skipped-shader list, shader caches, warm-up switches. -->
+        <activity
+            android:name=".OptimizeActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|keyboard|keyboardHidden|navigation|uiMode"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
         <!-- The game: a NativeActivity (libnier.so) with the touch controls over it. Exported so tools/apk.sh can open it
              directly with am start. -->
         <activity
